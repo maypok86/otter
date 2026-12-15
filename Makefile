@@ -27,6 +27,13 @@ test.unit: ## Run all unit tests
 test.32-bit: ## Run tests on 32-bit arch
 	GOARCH=386 go test -v ./...
 
+.PHONY: charts
+charts: hit-ratio-charts perf-charts ## Regenerate every documentation SVG from the saved measurements
+
+.PHONY: check-charts
+check-charts: charts ## Check that the committed SVGs match the saved measurements
+	git diff --exit-code HEAD -- docs/results
+
 HIT_TRACES ?= zipf s3 ds1 p8 gli oltp scarab mixed
 
 .PHONY: hit-ratio
@@ -34,16 +41,17 @@ hit-ratio: ## Run the hit ratio simulations and refresh the documentation charts
 	set -e; cd benchmarks/simulator; \
 	for trace in $(HIT_TRACES); do \
 		go run ./cmd -config "configs/$$trace.toml"; \
-		if [[ $$trace == gli ]]; then trace=glimpse; fi; \
-		cp "results/$$trace.svg" ../../docs/results/hit-ratio/; \
 	done
+	$(MAKE) hit-ratio-charts
+
+.PHONY: hit-ratio-charts
+hit-ratio-charts: ## Rebuild the hit ratio charts and gap table without replaying traces
+	cd benchmarks/simulator && go run ./cmd/summary results ../../docs/results/hit-ratio
 
 .PHONY: perf-charts
 perf-charts: ## Rebuild the throughput and memory charts from saved benchmark results
-	set -e; for suite in throughput memory; do \
-		(cd benchmarks/$$suite && go run ./cmd results/$$suite.txt); \
-		cp benchmarks/$$suite/results/*.svg docs/results/$$suite/; \
-	done
+	cd benchmarks/throughput && go run ./cmd results/throughput.txt ../../docs/results/throughput
+	cd benchmarks/memory && go run ./cmd results/memory.txt ../../docs/results/memory
 
 .PHONY: cover
 cover: test.unit ## Run all the tests and opens the coverage report
