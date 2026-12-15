@@ -403,6 +403,7 @@ type config struct {
 	expiry bool
 	// bounded limits the cache to one entry.
 	bounded bool
+	policy  otter.EvictionPolicy
 }
 
 var configs = [...]config{
@@ -410,6 +411,8 @@ var configs = [...]config{
 	{name: "expiry", expiry: true},
 	{name: "evicting", bounded: true},
 	{name: "evicting_expiry", expiry: true, bounded: true},
+	{name: "hotter", bounded: true, policy: otter.Hotter},
+	{name: "hotter_expiry", bounded: true, expiry: true, policy: otter.Hotter},
 }
 
 func newRecorder(keys int, cfg config) *recorder {
@@ -425,6 +428,7 @@ func newRecorder(keys int, cfg config) *recorder {
 	}
 	if cfg.bounded {
 		o.MaximumSize = 1
+		o.EvictionPolicy = cfg.policy
 		// Under the bucket lock, before the entry is removed.
 		o.OnAtomicDeletion = func(e otter.DeletionEvent[int, int]) {
 			if e.Cause == otter.CauseOverflow {

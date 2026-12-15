@@ -28,6 +28,21 @@ If your cache should not grow beyond a certain size, use `Options.MaximumSize`. 
 
 Alternately, if different cache entries have different "weights" -- for example, if your cache values have radically different memory footprints -- you may specify a weight function with `Options.Weigher` and a maximum cache weight with `Options.MaximumWeight`. In addition to the same caveats as `MaximumSize` requires, be aware that weights are computed at entry creation and update time, are static thereafter, and that relative weights are not used when making eviction selections.
 
+### Choosing an eviction policy
+
+Otter uses `otter.WTinyLFU` by default. To use [Hotter](https://github.com/AlexeyKupershtokh/hotter) with either size or weight limits, set `EvictionPolicy` when creating the cache.
+
+```go
+cache := otter.Must(&otter.Options[string, string]{
+	MaximumSize:    1000,
+	EvictionPolicy: otter.Hotter,
+})
+```
+
+Hotter estimates how likely a key is to return from its frequency and the time since its last access. It compares the oldest entry in a small admission window with a sample of residents. Time is measured in events processed by Otter's maintenance buffers, which can batch or drop reads. With a weight limit, the number of positive-weight entries sets the time scale. Zero-weight entries are exempt from size eviction.
+
+Expiration, loading, refresh and removal listeners work with either policy. Iterating over `Hottest` or `Coldest` with Hotter sorts a snapshot of the scores during maintenance, using O(n) extra space and O(n log n) comparisons.
+
 ## Time-based
 
 ```go

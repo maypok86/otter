@@ -43,6 +43,9 @@ const (
 )
 
 type policy[K comparable] struct {
+	// Only the selected policy allocates its storage. Both share the eviction callback,
+	// the node lifecycle and the accounting of the current and maximum weights.
+	hotter                    *hotterPolicy[K]
 	sketch                    *sketch[K]
 	window                    *deque.Linked
 	probation                 *deque.Linked
@@ -100,6 +103,10 @@ func (p *policy[K]) keyOf(n node.Node) K {
 
 // access updates the eviction policy based on node accesses.
 func (p *policy[K]) access(n node.Node) {
+	if p.hotter != nil {
+		p.hotter.access(n, p.keyOf(n))
+		return
+	}
 	p.sketch.increment(p.keyOf(n))
 	p.reorderNode(n)
 	p.hitsInSample++
@@ -132,6 +139,10 @@ func (p *policy[K]) accessUpdated(n node.Node, quiet bool) {
 // A node's weight is accounted in the weighted sizes if and only if the node is linked into
 // one of the queues, so that removing it subtracts exactly what was added.
 func (p *policy[K]) add(n node.Node) {
+	if p.hotter != nil {
+		p.addHotter(n)
+		return
+	}
 	// the current weight, which a writer may have changed in place since the insertion
 	nodeWeight := uint64(n.Weight())
 	// An out-of-order write: the node was replaced or removed before its insertion was
@@ -194,6 +205,15 @@ func (p *policy[K]) update(n, old node.Node, quiet bool) {
 	p.updateNode(n, old)
 	n.SetPolicyWeight(uint32(nodeWeight))
 	p.adjustAccounted(n, 0, nodeWeight)
+	if p.hotter != nil {
+		p.hotter.changeWeight(n, old.PolicyWeight(), uint32(nodeWeight))
+		if nodeWeight > p.maximum {
+			p.evictNode(n)
+		} else if !quiet {
+			p.access(n)
+		}
+		return
+	}
 	switch {
 	case n.InWindow():
 		switch {
@@ -221,6 +241,12 @@ func (p *policy[K]) update(n, old node.Node, quiet bool) {
 
 // updateNode puts n in the place of old, which must be linked, and stops accounting old.
 func (p *policy[K]) updateNode(n, old node.Node) {
+	if p.hotter != nil {
+		p.hotter.replace(n, old)
+		p.weightedSize -= uint64(old.PolicyWeight())
+		old.Die()
+		return
+	}
 	oldWeight := uint64(old.PolicyWeight())
 	n.SetQueueType(old.GetQueueType())
 
@@ -255,6 +281,13 @@ func (p *policy[K]) reweigh(n node.Node) {
 	n.SetPolicyWeight(uint32(newWeight))
 	p.adjustAccounted(n, oldWeight, newWeight)
 
+	if p.hotter != nil {
+		p.hotter.changeWeight(n, uint32(oldWeight), uint32(newWeight))
+		if newWeight > p.maximum {
+			p.evictNode(n)
+		}
+		return
+	}
 	switch {
 	case newWeight > p.maximum:
 		p.evictNode(n)
@@ -265,6 +298,9 @@ func (p *policy[K]) reweigh(n node.Node) {
 
 // contains reports whether n is present in the queue its type points to.
 func (p *policy[K]) contains(n node.Node) bool {
+	if p.hotter != nil {
+		return p.hotter.slot(n) != nil
+	}
 	switch {
 	case n.InWindow():
 		return p.window.Contains(n)
@@ -290,7 +326,11 @@ func (p *policy[K]) makeDead(n node.Node) {
 	if n.IsDead() {
 		return
 	}
-	if p.contains(n) {
+	if p.hotter != nil {
+		if p.hotter.remove(n) {
+			p.weightedSize -= uint64(n.PolicyWeight())
+		}
+	} else if p.contains(n) {
 		switch {
 		case n.InWindow():
 			p.window.Delete(n)
@@ -309,6 +349,9 @@ func (p *policy[K]) makeDead(n node.Node) {
 // is linked, unlinked or reweighed; moves between queues adjust them where they happen.
 func (p *policy[K]) adjustAccounted(n node.Node, oldWeight, newWeight uint64) {
 	p.weightedSize = p.weightedSize - oldWeight + newWeight
+	if p.hotter != nil {
+		return
+	}
 	switch {
 	case n.InWindow():
 		p.windowWeightedSize = p.windowWeightedSize - oldWeight + newWeight
@@ -319,6 +362,11 @@ func (p *policy[K]) adjustAccounted(n node.Node, oldWeight, newWeight uint64) {
 
 func (p *policy[K]) setMaximumSize(maximum uint64) {
 	if maximum == p.maximum {
+		return
+	}
+	if p.hotter != nil {
+		p.maximum = maximum
+		p.hotter.resize(maximum, p.isWeighted)
 		return
 	}
 
@@ -367,6 +415,10 @@ func (p *policy[K]) reorderProbation(n node.Node) {
 }
 
 func (p *policy[K]) evictNodes() {
+	if p.hotter != nil {
+		p.evictHotter()
+		return
+	}
 	candidate := p.evictFromWindow()
 	p.evictFromMain(candidate)
 }
@@ -494,6 +546,9 @@ func (p *policy[K]) evictFromMain(candidate node.Node) {
 // from its most recently used end, then the probation and window queues merged by descending
 // frequency.
 func (p *policy[K]) hottest() iter.Seq[node.Node] {
+	if p.hotter != nil {
+		return p.hotter.order(true)
+	}
 	return xiter.Concat(
 		p.protected.Backward(),
 		xiter.MergeFunc(p.probation.Backward(), p.window.Backward(), func(a, b node.Node) int {
@@ -506,6 +561,9 @@ func (p *policy[K]) hottest() iter.Seq[node.Node] {
 // probation queues merged by ascending frequency, then the protected queue from its least
 // recently used end.
 func (p *policy[K]) coldest() iter.Seq[node.Node] {
+	if p.hotter != nil {
+		return p.hotter.order(false)
+	}
 	return xiter.Concat(
 		xiter.MergeFunc(p.window.All(), p.probation.All(), p.compareFrequency),
 		p.protected.All(),
@@ -534,6 +592,9 @@ func (p *policy[K]) admit(candidateKey, victimKey K) bool {
 }
 
 func (p *policy[K]) climb() {
+	if p.hotter != nil {
+		return
+	}
 	p.determineAdjustment()
 	p.demoteFromMainProtected()
 	amount := p.adjustment
