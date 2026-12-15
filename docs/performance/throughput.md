@@ -6,15 +6,21 @@ Throughput benchmarks are a Go port of the Caffeine [benchmarks](https://github.
 
 | | |
 |---|---|
-| CPU | AMD Ryzen 7 7840H: 8 Zen 4 cores with SMT, a private 1 MB L2 per core and a shared 16 MB L3 |
-| OS | Linux (NixOS), the `performance` power profile |
-| Go | 1.27.1 |
-| Caches | otter (main), theine v0.6.2, ristretto v2.4.2, phuslu/lru v1.0.24, go-freelru v0.16.0, sturdyc v1.1.6, ccache v3.0.8, ttlcache v3.4.1, golang-lru v2.0.7 |
-| Method | 8 rounds, each running every cache once, so a slowdown of the machine is spread over all of them. The charts show the median. The run is pinned to one hardware thread per core, so two benchmark threads never share a core. |
+| CPU | AMD Ryzen 5 5600, 6 physical cores and 12 logical processors |
+| OS | Windows 11 Pro (amd64), default thread scheduling |
+| Go | 1.27.5 |
+| Caches | otter, otter-hotter, theine v0.6.2, ristretto v2.4.2, phuslu/lru v1.0.24, go-freelru v0.16.0, sturdyc v1.1.6, ccache v3.0.8, ttlcache v3.4.1, golang-lru v2.0.7 |
+| Method | 8 rounds, each running every cache once. The charts show median operations per second. |
 
-Every cache is bounded by the number of entries. sturdyc and ccache always expire entries, so they run with a 1 hour TTL everywhere; the others get a TTL only in the expiration benchmark. All benchmarks except the thread scaling run on 8 threads. The benchmark also reports the hit ratio, so a cache that drops entries can't look faster than it is.
+`otter` and `otter-hotter` use the same Otter build. Only the eviction policy changes, from the default W-TinyLFU to [Hotter](../user-guide/v2/features/eviction.md#choosing-an-eviction-policy).
 
-The source code is [here](https://github.com/maypok86/otter/blob/main/benchmarks/throughput/bench_test.go). To reproduce the results, run `bash bench.sh` from `benchmarks/throughput`: the script writes its results to `./results`. On a CPU with SMT, pin it to one hardware thread per core, for example `taskset -c 0,2,4,6,8,10,12,14 bash bench.sh` when the siblings are numbered in pairs.
+Each cache has an entry limit. The sturdyc and ccache adapters use a one-hour TTL throughout. The other adapters set a TTL only in the expiration benchmark. The bar charts use `GOMAXPROCS=8`. Check hit ratios alongside throughput because a miss can cost less than a hit.
+
+Run `bash bench.sh` in `benchmarks/throughput` to repeat the measurements and compare them with `benchstat`. Run `make perf-charts` at the repository root to redraw the charts from the saved results.
+
+### Comparing machines
+
+The [earlier run](https://github.com/maypok86/otter/blob/d280b153f762a84d38d6de9976dfbb33632eb008/benchmarks/throughput/results/throughput.txt) used a Ryzen 7 7840H on Linux with one hardware thread pinned per core. All series on this page were measured again on the same Windows host. Relative speeds can change across setups. For example, on Zipf eviction with six readers and two writers, Theine and Ristretto reached 58.42 and 26.91 million operations per second in the earlier run, compared with 6.63 and 35.59 million here.
 
 ## Classic benchmark
 
@@ -26,7 +32,7 @@ Every key fits in the cache, so every read is a hit and every write is an update
 
 This micro-benchmark tries to isolate the costs to only measuring the cache in a concurrent workload. It would show bottlenecks such as due to hardware cache coherence, data dependencies, poor branch prediction, saturation of the logic units, (lack of) SIMD, waits on the store buffer, blocking and context switches, system calls, inefficient algorithms, etc.
 
-The read/write mix is split by threads: with 75% reads, 6 threads read and 2 threads write.
+A mix labeled 75% reads assigns six goroutines to reads and two to writes. Each goroutine runs as fast as it can. If reads are cheaper, they can account for much more than 75% of the completed operations.
 
 === "reads=100%"
 
@@ -50,9 +56,7 @@ The read/write mix is split by threads: with 75% reads, 6 threads read and 2 thr
 
 ## Thread scaling
 
-The classic benchmark on 1, 2, 4 and 8 threads. At least 8 goroutines always run, so that the read/write split stays the same on fewer cores. Every thread gets a core of its own: SMT siblings share the execution units of their core, so they would show that sharing rather than how the caches scale.
-
-All 8 cores share one L3, so there is no point at which cache lines start to travel between clusters of cores. On pure reads, otter and theine grow almost linearly, about 7x from 1 to 8 threads, while the sharded LRUs (phuslu/lru, go-freelru) grow 2.5–3x. With writes only, otter grows 5.5x and the sharded LRUs 2.5–3x, while theine, ristretto and ccache, which apply writes to their policy under one lock, don't grow at all. The caches that guard an LRU list with a single mutex (ttlcache, golang-lru) peak on one thread and lose a quarter to more than half of that once a second thread joins.
+The classic benchmark runs with `GOMAXPROCS` set to 1, 2, 4 and 8. At least 8 goroutines run in each case to preserve the same split between readers and writers. On this six-core CPU, the eight-thread runs can share physical cores.
 
 === "reads=100%"
 
@@ -78,19 +82,20 @@ All 8 cores share one L3, so there is no point at which cache lines start to tra
 
 The cache holds 8,192 entries out of 32,768 keys, so reads miss and writes insert new entries and evict old ones. The requests follow a zipf or a uniform distribution.
 
-Hit ratio with 75% reads:
+The table shows median hit ratios with 75% of the goroutines reading and 25% writing.
 
-| Cache | zipf | uniform |
-|---|---|---|
-| otter | 72.2% | 55.5% |
-| theine | 69.8% | 52.6% |
-| ristretto | 72.4% | 55.4% |
-| phuslu/lru | 68.8% | 50.5% |
-| go-freelru | 68.0% | 49.6% |
-| sturdyc | 65.5% | 45.6% |
-| ccache | 70.0% | 52.5% |
-| ttlcache | 66.7% | 44.9% |
-| golang-lru | 69.3% | 48.2% |
+| Cache | Zipf | Uniform |
+|---|---:|---:|
+| otter | 73.3% | 56.6% |
+| otter-hotter | 73.6% | 56.5% |
+| theine | 71.2% | 54.6% |
+| ristretto | 72.2% | 55.2% |
+| phuslu/lru | 69.0% | 50.5% |
+| go-freelru | 71.1% | 52.7% |
+| sturdyc | 64.9% | 44.7% |
+| ccache | 69.7% | 51.7% |
+| ttlcache | 66.9% | 45.9% |
+| golang-lru | 67.7% | 46.5% |
 
 ### Zipf
 
@@ -192,10 +197,10 @@ Every request goes through the loading API of the caches that have one, on the z
 
 ## Conclusion
 
-Otter is the fastest cache on pure reads in every benchmark except the large cache: 1.5x ahead of the next cache in the classic benchmark (165M ops/s against 113M for theine) and 1.4–1.5x under eviction, but only 6% ahead of theine with expiration. With 75% reads it is still the fastest in the classic benchmark (126M ops/s against 92M for phuslu/lru) and under eviction, and about even with phuslu/lru with expiration. It also scales the best, about 7x from 1 to 8 threads on reads and 5.5x on writes. Under eviction, its hit ratio is the highest or within a quarter of a point of it.
+With eight threads, pure reads in the classic benchmark reached about 109.4 million operations per second for both Otter configurations. Their medians differed by less than 2% across all five classic mixes. In the expiration benchmark the differences stayed below 1%.
 
-On writes, phuslu/lru is faster. With half reads, otter is about even with it in the classic benchmark (95M ops/s against 91M) and slower under eviction and expiration; with fewer reads, phuslu/lru is faster in every benchmark. Its sharded, array-backed LRU makes a write cheap, while otter also updates its eviction policy and buffers. The gap is the largest when every write is an insert that evicts: 65–69M ops/s for phuslu/lru against 6.5–9.4M for otter. Such workloads are uncommon for caches, since they mean a low hit ratio, but if that's your workload, a sharded LRU will serve it faster.
+The largest difference between the two policies appeared on write-only Zipf traffic with eviction. `otter` processed 9.36 million operations per second and `otter-hotter` processed 8.48 million, a 9.4% decrease. In the loading benchmark, `otter-hotter` reached 14.34 million operations per second against 13.20 million for `otter`, an 8.7% increase.
 
-On a single thread, otter is slower than phuslu/lru, go-freelru and golang-lru on every mix: with pure reads, it does 22M ops/s against 24–36M for them. With a million entries, the hash table no longer fits in the CPU caches. There, otter falls behind ristretto on pure reads (31M ops/s against 36M), is level with phuslu/lru, and is behind phuslu/lru on every other mix.
+On the read-only uniform eviction workload, `otter-hotter` processed 5.2% more operations per second, but its hit ratio was 51.3% compared with 56.5% for `otter`. The two caches performed different amounts of work per request.
 
-The caches that guard an LRU list with a single mutex (ttlcache, golang-lru) do at most 13M ops/s on any workload from 2 threads up.
+phuslu/lru led the write-only workloads. At a million entries it also led the 75% reader workload, at 24.15 million operations per second compared with 22.00 million for `otter` and 21.31 million for `otter-hotter`.
