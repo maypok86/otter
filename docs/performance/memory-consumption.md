@@ -6,7 +6,9 @@ This benchmark fills a cache to its capacity with 32-byte keys and measures how 
 
 Some caches keep fewer entries than their capacity: phuslu/lru and go-freelru split the capacity between shards, and sturdyc evicts in batches. The charts show the memory per entry the cache actually kept, so keeping fewer entries doesn't make a cache look smaller.
 
-The source code can be found [here](https://github.com/maypok86/otter/tree/main/benchmarks/memory).
+The two Otter configurations differ only in eviction policy. `otter` uses W-TinyLFU and `otter-hotter` uses [Hotter](../user-guide/v2/features/eviction.md#choosing-an-eviction-policy). Both finish pending maintenance before the second measurement.
+
+These measurements used Go 1.27.5 on Windows 11 (amd64). Run `bash bench.sh` in `benchmarks/memory` to repeat them. Run `make perf-charts` at the repository root to redraw the charts from the saved results.
 
 ### All capacities
 
@@ -36,9 +38,9 @@ The source code can be found [here](https://github.com/maypok86/otter/tree/main/
 
 ### Conclusion
 
-phuslu/lru needs the least memory: 61–77 bytes per entry from 10,000 entries up. It keeps entries in arrays instead of separate objects, which pays off most with small entries like these. It keeps 92–99.5% of its capacity, because every shard has its own limit.
+At one million entries, `otter` used 117.02 MiB and `otter-hotter` used 131.90 MiB. Both kept every entry. The difference was about 15 bytes per entry. Hotter stores a node pointer, the last access time and a frequency counter in a 16-byte slot on amd64. The net difference also depends on the space each policy uses for its frequency sketch.
 
-Otter needs 116–130 bytes per entry from 10,000 entries up, the least among the caches with a policy smarter than LRU, even though it also keeps read and write buffers. go-freelru needs less than otter between 10,000 and 100,000 entries, and more at a million.
+From 10,000 entries up, phuslu/lru used the least memory at 61–76 bytes per entry. It kept 95–99.4% of its capacity because each shard has its own limit.
 
 Ristretto needs the most memory at 1,000 and 10,000 entries, because it is configured, as its docs recommend, with 10 admission counters per entry.
 

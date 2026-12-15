@@ -38,6 +38,13 @@ hit-ratio: ## Run the hit ratio simulations and refresh the documentation charts
 		cp "results/$$trace.svg" ../../docs/results/hit-ratio/; \
 	done
 
+.PHONY: perf-charts
+perf-charts: ## Rebuild the throughput and memory charts from saved benchmark results
+	set -e; for suite in throughput memory; do \
+		(cd benchmarks/$$suite && go run ./cmd results/$$suite.txt); \
+		cp benchmarks/$$suite/results/*.svg docs/results/$$suite/; \
+	done
+
 .PHONY: cover
 cover: test.unit ## Run all the tests and opens the coverage report
 	go tool cover -html=coverage.txt
