@@ -70,7 +70,9 @@ When the cache is below 50% of its maximum capacity the eviction policy is not y
 
 #### HashDoS protection
 
-When the keys have the same hash code, or hash to the same locations, the collisions could be exploited to degrade performance. An attack on TinyLFU is to use a collision to artificially raise the estimated frequency of the eviction policy's victim. This results in all new arrivals being rejected by the frequency filter, thereby making the cache ineffective. A solution is to introduce a small amount of jitter so that the decision is non-deterministic. This is done by randomly admitting ~1% of the rejected candidates that have a moderate frequency.
+Collisions in the frequency sketch can inflate the estimated popularity of an entry. To keep this from repeatedly blocking admission, W-TinyLFU gives a candidate that loses the frequency comparison a 1 in 128 chance of admission if its estimated frequency is at least six.
+
+This admission rule applies only to W-TinyLFU. Both policies use Otter's randomly seeded hash table. Hotter also samples residents at random, but once it has selected a sample, the scores determine which entry leaves.
 
 ### Hotter
 
