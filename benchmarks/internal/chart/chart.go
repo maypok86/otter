@@ -45,21 +45,21 @@ type Line struct {
 // colors keeps the color of a cache the same on every chart, even when
 // some caches are missing from it.
 var colors = map[string]string{
-	"otter":      "#5470c6",
-	"otter v3":   "#008069",
-	"theine":     "#91cc75",
-	"ristretto":  "#fac858",
-	"sturdyc":    "#ee6666",
-	"ccache":     "#73c0de",
-	"phuslu":     "#3ba272",
-	"freelru":    "#749f83",
-	"ttlcache":   "#fc8452",
-	"golang-lru": "#9a60b4",
-	"lru":        "#9a60b4",
-	"arc":        "#ea7ccc",
-	"s3-fifo":    "#2f4554",
-	"clock-pro":  "#61a0a8",
-	"optimal":    "#6e7074",
+	"otter":        "#5470c6",
+	"otter-hotter": "#008069",
+	"theine":       "#91cc75",
+	"ristretto":    "#fac858",
+	"sturdyc":      "#ee6666",
+	"ccache":       "#73c0de",
+	"phuslu":       "#3ba272",
+	"freelru":      "#749f83",
+	"ttlcache":     "#fc8452",
+	"golang-lru":   "#9a60b4",
+	"lru":          "#9a60b4",
+	"arc":          "#ea7ccc",
+	"s3-fifo":      "#2f4554",
+	"clock-pro":    "#61a0a8",
+	"optimal":      "#6e7074",
 }
 
 // fallbackColors are used for the series without a fixed color.

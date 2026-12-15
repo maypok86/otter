@@ -1,6 +1,6 @@
 # Hit ratio
 
-The charts compare `otter` (the default W-TinyLFU policy) with `otter v3` (the same cache with [Hotter](../user-guide/v2/features/eviction.md#choosing-an-eviction-policy) enabled). The label `otter v3` refers only to this benchmark configuration.
+The charts compare `otter` (the default W-TinyLFU policy) with `otter-hotter` (the same cache with [Hotter](../user-guide/v2/features/eviction.md#choosing-an-eviction-policy) enabled).
 
 The original series are from [Otter's published charts](https://github.com/maypok86/otter/tree/d280b153f762a84d38d6de9976dfbb33632eb008/docs/results/hit-ratio). Each new point is one run with the same trace and capacity. Run `make hit-ratio` from the repository root to rerun all policies on all eight traces, or `make hit-ratio HIT_TRACES=p8` for P8 alone. Results can vary between runs.
 
