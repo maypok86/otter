@@ -27,6 +27,17 @@ test.unit: ## Run all unit tests
 test.32-bit: ## Run tests on 32-bit arch
 	GOARCH=386 go test -v ./...
 
+HIT_TRACES ?= zipf s3 ds1 p8 gli oltp scarab mixed
+
+.PHONY: hit-ratio
+hit-ratio: ## Run the hit ratio simulations and refresh the documentation charts
+	set -e; cd benchmarks/simulator; \
+	for trace in $(HIT_TRACES); do \
+		go run ./cmd -config "configs/$$trace.toml"; \
+		if [[ $$trace == gli ]]; then trace=glimpse; fi; \
+		cp "results/$$trace.svg" ../../docs/results/hit-ratio/; \
+	done
+
 .PHONY: cover
 cover: test.unit ## Run all the tests and opens the coverage report
 	go tool cover -html=coverage.txt

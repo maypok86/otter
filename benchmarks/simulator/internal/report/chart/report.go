@@ -47,7 +47,11 @@ func (c *Chart) Report() error {
 		for _, res := range results {
 			ratios = append(ratios, res.Ratio())
 		}
-		names = append(names, results[0].Name())
+		name := results[0].Name()
+		if name == "otter-hotter" {
+			name = "otter v3"
+		}
+		names = append(names, name)
 		values = append(values, ratios)
 	}
 

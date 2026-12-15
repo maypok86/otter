@@ -46,6 +46,7 @@ type Line struct {
 // some caches are missing from it.
 var colors = map[string]string{
 	"otter":      "#5470c6",
+	"otter v3":   "#008069",
 	"theine":     "#91cc75",
 	"ristretto":  "#fac858",
 	"sturdyc":    "#ee6666",
