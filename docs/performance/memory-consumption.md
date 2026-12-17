@@ -1,5 +1,7 @@
 # Memory consumption
 
+The saved `otter-hotter` measurements on this page use the [earlier single-curve policy](https://github.com/AlexeyKupershtokh/otter/tree/4e6f497fd5b5fc10b02c36d75684aa8c24be3d1e). The current [Hotter policy](design.md#hotter) learns two return curves.
+
 ### Description
 
 This benchmark fills a cache to its capacity with 32-byte keys and measures how much memory the cache itself needs per entry. Keys and values are allocated before the measurement starts, and the heap is measured after a garbage collection on both sides, so neither the payload nor the garbage left from filling the cache is counted. Every cache runs in its own process with a 1 hour expiration, which is how most caches are used.

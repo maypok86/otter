@@ -1,5 +1,7 @@
 # Throughput
 
+The saved `otter-hotter` measurements on this page use the [earlier single-curve policy](https://github.com/AlexeyKupershtokh/otter/tree/4e6f497fd5b5fc10b02c36d75684aa8c24be3d1e). The current [Hotter policy](design.md#hotter) learns two return curves.
+
 Throughput benchmarks are a Go port of the Caffeine [benchmarks](https://github.com/ben-manes/caffeine/blob/master/caffeine/src/jmh/java/com/github/benmanes/caffeine/cache/GetPutBenchmark.java), extended with workloads that evict, expire, load and don't fit in the CPU caches.
 
 ## Setup

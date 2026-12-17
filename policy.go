@@ -104,7 +104,7 @@ func (p *policy[K]) keyOf(n node.Node) K {
 // access updates the eviction policy based on node accesses.
 func (p *policy[K]) access(n node.Node) {
 	if p.hotter != nil {
-		p.hotter.access(n, p.keyOf(n))
+		p.hotter.access(n, p.keyOf(n), true)
 		return
 	}
 	p.sketch.increment(p.keyOf(n))
@@ -210,7 +210,7 @@ func (p *policy[K]) update(n, old node.Node, quiet bool) {
 		if nodeWeight > p.maximum {
 			p.evictNode(n)
 		} else if !quiet {
-			p.access(n)
+			p.hotter.access(n, p.keyOf(n), false)
 		}
 		return
 	}

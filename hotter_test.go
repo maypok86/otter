@@ -81,8 +81,8 @@ func TestHotterAdmission(t *testing.T) {
 	require.Equal(t, hot, cold)
 	// The victim entered at key+1 and waited until the new insertion.
 	b := hotterBin(uint32(h.now) - uint32(removed[0].Key+1))
-	require.Equal(t, 1.0, h.history.ends[b])
-	require.Zero(t, h.history.hits[b])
+	require.Equal(t, float32(1), h.history[0].ends[b])
+	require.Zero(t, h.history[0].hits[b])
 }
 
 func TestHotterWeightTransitions(t *testing.T) {
@@ -237,7 +237,7 @@ func TestHotterLateTasks(t *testing.T) {
 
 func TestHotterIndex(t *testing.T) {
 	t.Parallel()
-	var h hotterHistory
+	var h hotterCurve
 	for i := uint32(1); i <= 600; i++ {
 		h.finish(i, i%3 == 0)
 	}
@@ -248,15 +248,15 @@ func TestHotterIndex(t *testing.T) {
 	for i := 1; i < hotterBins; i++ {
 		var hits, spent, best float64
 		for j := i; j < hotterBins; j++ {
-			hits += old.hits[j]
+			hits += float64(old.hits[j])
 			width := float64(hotterLower(j+1) - hotterLower(j))
-			spent += width + old.partial[j]
+			spent += width + float64(old.partial[j])
 			for k := j + 1; k < hotterBins; k++ {
-				spent += old.ends[k] * width
+				spent += float64(old.ends[k]) * width
 			}
 			best = max(best, hits/spent)
 		}
-		require.InDelta(t, best, h.value[i], 1e-14)
+		require.Equal(t, float32(best), h.value[i])
 		require.Equal(t, .875*old.hits[i], h.hits[i])
 	}
 }
@@ -280,4 +280,124 @@ func TestHotterClockAndSketch(t *testing.T) {
 	require.Greater(t, h.aged, uint64(1<<32))
 	require.GreaterOrEqual(t, h.guard, 0.0)
 	require.LessOrEqual(t, h.guard, 1.0)
+}
+
+func TestHotterIntervals(t *testing.T) {
+	t.Parallel()
+	c := Must(&Options[int, int]{MaximumSize: 1600, EvictionPolicy: Hotter, Executor: func(fn func()) { fn() }})
+	c.Set(1, 1)
+	h := c.cache.evictionPolicy.hotter
+	hit := func(gap int, class, count uint8) {
+		t.Helper()
+		for range gap - 1 {
+			c.Set(2, 2)
+		}
+		c.GetIfPresent(1)
+		c.CleanUp()
+		require.Equal(t, class, h.slots[0].class())
+		require.Equal(t, count, h.slots[0].frequency)
+	}
+	hit(1, 0, 3)
+	hit(1, 0, 5)
+	hit(4, 0, 5)
+	hit(5, 1, 5)
+	require.Equal(t, float32(1), h.history[0].hits[hotterBin(5)])
+	require.Zero(t, h.history[1].hits[hotterBin(5)])
+	hit(100, 1, 5)
+	hit(101, 1, 6)
+	c.Invalidate(1)
+	c.Set(1, 1)
+	e := h.slot(c.cache.hashmap.Get(1))
+	require.Zero(t, e.class())
+	require.Equal(t, uint8(5), e.frequency)
+	validateCache(t, c)
+}
+
+func TestHotterRepeatedBatches(t *testing.T) {
+	t.Parallel()
+	var history hotterHistory
+	add := func(class int, age uint32, n int) {
+		for range n {
+			history[class].finish(age, true)
+		}
+	}
+	add(0, 768, 256)
+	guard, boost := history.adapt(10, 1024, 4, false)
+	require.Zero(t, guard)
+	require.Zero(t, boost)
+	require.Positive(t, history[0].value[hotterBin(768)])
+	add(1, 2048, 4096)
+	guard, _ = history.adapt(10, 1024, 0, true)
+	require.Greater(t, guard, .25)
+
+	history = hotterHistory{}
+	add(0, 1280, 128)
+	add(1, 1280, 1024)
+	guard, _ = history.adapt(10, 1024, 0, false)
+	require.Greater(t, guard, .25)
+	guard, boost = history.adapt(10, 1024, 0, true)
+	require.Zero(t, guard)
+	require.Zero(t, boost)
+}
+
+func TestHotterSampling(t *testing.T) {
+	t.Parallel()
+	c := Must(&Options[int, int]{MaximumSize: 8, EvictionPolicy: Hotter, StatsRecorder: stats.NewCounter(), Executor: func(fn func()) { fn() }})
+	c.Set(1, 1)
+	c.Set(2, 2)
+	h := c.cache.evictionPolicy.hotter
+	for range 16 {
+		c.GetIfPresent(1)
+	}
+	c.CleanUp()
+	require.Equal(t, uint64(18), h.now)
+	for i := 1; i <= 34; i++ {
+		c.GetIfPresent(1)
+		c.GetIfPresent(2)
+		c.CleanUp()
+		require.Equal(t, uint64(18+2*(min(i, 2)+max(0, i-2)/16)), h.now)
+	}
+	c.Invalidate(1)
+	require.Zero(t, h.readRun)
+	c.GetIfPresent(2)
+	c.CleanUp()
+	require.Equal(t, uint64(27), h.now)
+	require.Equal(t, uint64(85), c.Stats().Hits)
+	validateCache(t, c)
+}
+
+func TestHotterSaturation(t *testing.T) {
+	t.Parallel()
+	c := Must(&Options[int, int]{MaximumSize: 64, InitialCapacity: 16, EvictionPolicy: Hotter, Executor: func(fn func()) { fn() }})
+	c.Set(1, 1)
+	h := c.cache.evictionPolicy.hotter
+	hit := func() {
+		c.GetIfPresent(1)
+		c.CleanUp()
+	}
+	hit()
+	hit()
+	require.NotZero(t, h.slots[0].flags&hotterSketchFull)
+	for i := 2; i <= 17; i++ {
+		c.Set(i, i)
+	}
+	require.Zero(t, h.slots[0].flags&hotterSketchFull)
+	hit()
+	hit()
+	hit()
+	require.NotZero(t, h.slots[0].flags&hotterSketchFull)
+	// In the stable phase only one hit in eight advances the sketch clock.
+	h.now = h.period - 1
+	for range 7 {
+		hit()
+	}
+	require.Equal(t, h.period-1, h.now)
+	hit()
+	require.Equal(t, h.period, h.now)
+	require.Zero(t, h.slots[0].flags&hotterSketchFull)
+	for range 8 {
+		hit()
+	}
+	require.NotZero(t, h.slots[0].flags&hotterSketchFull)
+	validateCache(t, c)
 }

@@ -25,13 +25,23 @@ import (
 	"github.com/maypok86/otter/v2/internal/xruntime"
 )
 
+const (
+	hotterReused uint8 = 1 << iota
+	hotterSketchFull
+)
+
 // A dense array makes the four random blocks cheap to sample. No values are
 // copied when an entry changes regions. Only maintenance touches these slots.
 type hotterSlot struct {
 	ptr       unsafe.Pointer
 	last      uint32
 	frequency uint8
+	flags     uint8
+	pending   uint8
+	reads     uint8
 }
+
+func (e *hotterSlot) class() uint8 { return e.flags & hotterReused }
 
 type hotterStore struct {
 	kind   *node.Kind
@@ -39,8 +49,10 @@ type hotterStore struct {
 	slots  []hotterSlot
 	// Positive weights occupy [0,active). Zero-weight entries stay reachable
 	// for iteration and reweighing without ever entering the victim sample.
-	active int
-	cursor int
+	active  int
+	cursor  int
+	readRun uint64
+	changed uint64
 	hotterModel
 }
 
@@ -89,6 +101,7 @@ func (h *hotterStore) resize(maximum uint64, weighted bool) {
 	}
 	h.configure(maximum)
 	h.cursor = 0
+	h.readRun, h.changed = 0, h.now
 	h.q, h.recent, h.fitted = 0, 0, h.now
 }
 
@@ -119,11 +132,23 @@ func (h *hotterStore) reserve(weighted bool) {
 	if h.active >= len(h.sketch)/8 && uint64(len(h.sketch)/8) < limit {
 		count := min(limit, uint64(max(16, 2*(h.active+1))))
 		h.sketch = make([]byte, count*8)
+		h.resetSaturation()
 	}
 }
 
-func (h *hotterStore) record(hash uint64) uint8 {
-	f := h.observe(hash)
+// A counter can fall below saturation only on decay or sketch growth.
+func (h *hotterStore) resetSaturation() {
+	for i := range h.slots[:h.active] {
+		h.slots[i].flags &^= hotterSketchFull
+	}
+}
+
+func (h *hotterPolicy[K]) record(key K, e *hotterSlot) uint8 {
+	h.advance()
+	if h.now-h.aged >= h.period {
+		h.decay()
+		h.resetSaturation()
+	}
 	// Keep modular age differences unambiguous across a 32-bit wrap.
 	if h.now%(1<<31) == 0 {
 		now := uint32(h.now)
@@ -133,22 +158,74 @@ func (h *hotterStore) record(hash uint64) uint8 {
 			}
 		}
 	}
+	if e != nil && e.flags&hotterSketchFull != 0 {
+		return hotterMaxEstimate
+	}
+	f := h.observe(h.hasher.Hash(key))
+	if e != nil && f == hotterMaxEstimate {
+		e.flags |= hotterSketchFull
+	}
 	return f
 }
 
-func (h *hotterPolicy[K]) access(n node.Node, key K) {
+// Otter delivers buffered hits under the maintenance lock. After 2C hits
+// without a mapping change, record the first two per key and each 16th after.
+func (h *hotterStore) sample(e *hotterSlot, read bool) bool {
+	limit := 2 * uint64(h.capacity)
+	if h.readRun >= limit {
+		e.reads++
+		if e.reads == 18 {
+			e.reads = 2
+		}
+		return e.reads <= 2
+	}
+	if read {
+		h.readRun++
+		if h.readRun == limit {
+			for i := range h.slots[:h.active] {
+				h.slots[i].reads = 0
+			}
+		}
+	}
+	// Replacements interrupt the read run, but established keys can still
+	// sample one hit in eight when there have been no insertions or removals.
+	if h.now-h.changed >= limit && e.frequency >= hotterMaxEstimate {
+		e.pending = (e.pending + 1) % 8
+		return e.pending == 0
+	}
+	return true
+}
+
+func (h *hotterPolicy[K]) access(n node.Node, key K, read bool) {
 	e := h.slot(n)
 	if e == nil {
 		// Reads can precede their insertion or outlive their removal.
 		return
 	}
-	f := h.record(h.hasher.Hash(key))
-	h.history.finish(uint32(h.now)-e.last, true)
+	// Zero-weight entries live outside the sampled prefix. Their sketch
+	// saturation is not tracked across decays.
+	resident := e
+	if n.PolicyWeight() == 0 {
+		resident = nil
+	} else if !h.sample(e, read) {
+		return
+	}
+	f := h.record(key, resident)
+	age := uint32(h.now) - e.last
+	// Finish the interval in its starting class. A spaced hit promotes the next one.
+	h.history[e.class()].finish(age, true)
+	if age > max(1, uint32(h.window)/4) {
+		e.flags |= hotterReused
+	}
 	h.recent++
 	if e.frequency == 15 {
 		h.saturated++
 	}
-	e.frequency = min(15, max(f, e.frequency+1))
+	// Bursts update the sketch without inflating the resident count.
+	if age > h.capacity/16 {
+		e.frequency++
+	}
+	e.frequency = min(15, max(f, e.frequency))
 	e.last = uint32(h.now)
 }
 
@@ -160,7 +237,8 @@ func (p *policy[K]) addHotter(n node.Node) {
 	w := n.Weight()
 
 	h.reserve(p.isWeighted)
-	f := h.record(h.hasher.Hash(p.keyOf(n)))
+	f := h.record(p.keyOf(n), nil)
+	h.readRun, h.changed = 0, h.now
 	n.SetPolicyWeight(w)
 	p.weightedSize += uint64(w)
 	h.slots = append(h.slots, hotterSlot{ptr: node.PointerOf(n), last: uint32(h.now), frequency: f})
@@ -174,15 +252,20 @@ func (p *policy[K]) addHotter(n node.Node) {
 func (h *hotterStore) changeWeight(n node.Node, old, w uint32) {
 	switch {
 	case old == 0 && w != 0:
-		h.swap(h.slot(n), &h.slots[h.active])
+		e := h.slot(n)
+		e.reads = 0
+		h.swap(e, &h.slots[h.active])
 		h.active++
 	case old != 0 && w == 0:
+		e := h.slot(n)
+		e.flags &^= hotterSketchFull
 		h.active--
-		h.swap(h.slot(n), &h.slots[h.active])
+		h.swap(e, &h.slots[h.active])
 	}
 }
 
 func (h *hotterStore) replace(n, old node.Node) {
+	h.readRun = 0
 	e := h.slot(old)
 	h.links(e.ptr).Prev = nil
 	e.ptr = node.PointerOf(n)
@@ -193,6 +276,7 @@ func (h *hotterStore) remove(n node.Node) bool {
 	if h.slot(n) == nil {
 		return false
 	}
+	h.readRun, h.changed = 0, h.now
 	h.changeWeight(n, n.PolicyWeight(), 0)
 	last := len(h.slots) - 1
 	h.swap(h.slot(n), &h.slots[last])
@@ -270,7 +354,7 @@ func (p *policy[K]) evictHotter() {
 				continue
 			}
 			if age := uint32(h.now) - victim.last; age != 0 {
-				h.history.finish(age, false)
+				h.history[victim.class()].finish(age, false)
 			}
 			h.swap(candidate, victim)
 			p.makeDead(n)

@@ -76,7 +76,11 @@ This admission rule applies only to W-TinyLFU. Both policies use Otter's randoml
 
 ### Hotter
 
-With `EvictionPolicy: otter.Hotter`, the policy estimates how many hits an entry could earn per unit of extra waiting time. It measures time in events processed by cache maintenance. A return ends a wait with a hit. Eviction ends it without a hit. Hotter groups these observations by age and periodically updates a table of scores.
+With `EvictionPolicy: otter.Hotter`, the policy estimates how many hits an entry could earn per unit of extra waiting time. It measures time in events processed by cache maintenance. A return ends a wait with a hit. Eviction ends it without a hit. Otter adapts the [M+ policy from Hotter](https://github.com/AlexeyKupershtokh/hotter/tree/289e5f7d79a14d168306316535ccb4786a078c7c) to its own map and maintenance buffers.
+
+Hotter fits two return curves in 4 KiB. New entries start on the first curve. A hit after a gap longer than both one event and a quarter of the FIFO window closes the current interval on its original curve and moves future intervals to the second curve. Rapid hits can raise the sketch estimate, but the resident counter earns an extra increment only after a gap longer than one sixteenth of the capacity. When the histories suggest a second pass over a batch, Hotter drops the extra protection for residents until the next fit.
+
+After twice the capacity in buffered hits without an insertion, removal or node replacement, the model records the first two hits per key and then every sixteenth. Replacements interrupt this run. If membership stays stable for twice the capacity in model events, established keys can still be sampled once in eight. In-place updates arrive through Otter's read buffer. Sampling leaves cache statistics and expiration processing unchanged.
 
 The [Hotter guide](https://alexeykupershtokh.github.io/hotter/guide.html) traces the design to the following work.
 

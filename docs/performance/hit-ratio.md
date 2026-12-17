@@ -1,5 +1,7 @@
 # Hit ratio
 
+The saved `otter-hotter` measurements on this page use the [earlier single-curve policy](https://github.com/AlexeyKupershtokh/otter/tree/4e6f497fd5b5fc10b02c36d75684aa8c24be3d1e). The current [Hotter policy](design.md#hotter) learns two return curves.
+
 The charts compare `otter` (the default W-TinyLFU policy) with `otter-hotter` (the same cache with [Hotter](../user-guide/v2/features/eviction.md#choosing-an-eviction-policy) enabled).
 
 Every chart also shows `optimal`, Belady's MIN policy. It knows the whole trace: it evicts the entry that is needed again furthest in the future, and it doesn't admit an entry that would be evicted first. No cache can beat it on the same trace, which makes it a useful upper bound. It levels off too, because the first access to a key is a miss for any cache.
