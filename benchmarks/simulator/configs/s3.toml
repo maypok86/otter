@@ -3,6 +3,7 @@ name = "S3"
 capacities = [ 100_000, 200_000, 300_000, 400_000, 500_000, 600_000, 700_000, 800_000 ]
 caches = [
     "otter",
+    "otter-hotter",
     "theine",
     "ristretto",
     "sturdyc",

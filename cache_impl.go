@@ -188,7 +188,11 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 			//nolint:gosec // there's no overflow
 			expectedSize = min(maximum, uint64(o.getInitialCapacity()))
 		}
-		c.evictionPolicy = newPolicy[K](nodeManager.Kind, withWeight, expectedSize, nodeManager.KeyOffset(), c.evictNode)
+		if o.EvictionPolicy == Hotter {
+			c.evictionPolicy = newHotterPolicy[K](nodeManager.Kind, withWeight, expectedSize, nodeManager.KeyOffset(), c.evictNode)
+		} else {
+			c.evictionPolicy = newPolicy[K](nodeManager.Kind, withWeight, expectedSize, nodeManager.KeyOffset(), c.evictNode)
+		}
 	}
 
 	if o.ExpiryCalculator != nil {
@@ -2041,7 +2045,7 @@ func (c *cache[K, V]) shouldDrainBuffers(delayable bool) bool {
 
 func (c *cache[K, V]) skipReadBuffer() bool {
 	return !c.withMaintenance || // without read buffer
-		(!c.withExpiration && c.withEviction && c.evictionPolicy.sketch.isNotInitialized())
+		(!c.withExpiration && c.withEviction && c.evictionPolicy.sketch != nil && c.evictionPolicy.sketch.isNotInitialized())
 }
 
 func (c *cache[K, V]) afterWriteTask(t *task) {
