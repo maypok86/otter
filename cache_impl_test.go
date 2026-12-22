@@ -2089,3 +2089,34 @@ func testReadExtendsDeadline[V any](t *testing.T, v V) {
 	require.True(t, ok)
 	require.Equal(t, time.Minute, entry.ExpiresAfter(), "the read did not extend the deadline")
 }
+
+// GetIfPresent never starts a refresh. Only expiration needs the current time.
+func TestGetIfPresent_ClockOnlyForExpiration(t *testing.T) {
+	t.Parallel()
+	for _, expiry := range []bool{false, true} {
+		clock := &countingClock{nonTickingClock: newNonTickingClock()}
+		opts := &Options[int, int]{Clock: clock, RefreshCalculator: RefreshWriting[int, int](time.Second), Executor: func(f func()) { f() }}
+		if expiry {
+			opts.ExpiryCalculator = ExpiryWriting[int, int](2 * time.Second)
+		}
+		c := Must(opts)
+		defer c.StopAllGoroutines()
+		c.Set(1, 42)
+		clock.Sleep(time.Second)
+		before := clock.calls.Load()
+		v, ok := c.GetIfPresent(1)
+		require.True(t, ok)
+		require.Equal(t, 42, v)
+		v, ok = c.GetIfPresent(2)
+		require.False(t, ok)
+		require.Zero(t, v)
+		if !expiry {
+			require.Equal(t, before, clock.calls.Load())
+			continue
+		}
+		clock.Sleep(time.Second)
+		v, ok = c.GetIfPresent(1)
+		require.False(t, ok)
+		require.Zero(t, v)
+	}
+}
