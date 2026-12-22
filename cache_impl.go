@@ -2249,7 +2249,7 @@ func (c *cache[K, V]) runTask(t *task) {
 		return
 	}
 
-	n := t.node()
+	n := c.nodeManager.FromPointer(t.n)
 	switch t.writeReason {
 	case addReason:
 		if c.withExpiration {
@@ -2259,7 +2259,7 @@ func (c *cache[K, V]) runTask(t *task) {
 			c.evictionPolicy.add(n)
 		}
 	case updateReason:
-		old := t.oldNode()
+		old := c.nodeManager.FromPointer(t.old)
 		if c.withExpiration {
 			c.timerWheel.Unschedule(old)
 			c.timerWheel.Schedule(n)
@@ -2322,8 +2322,8 @@ func (c *cache[K, V]) climb() {
 // which costs more than the allocation.
 func newTask(n, old node.Node, writeReason reason) *task {
 	return &task{
-		n:           n,
-		old:         old,
+		n:           node.PointerOf(n),
+		old:         node.PointerOf(old),
 		writeReason: writeReason,
 	}
 }

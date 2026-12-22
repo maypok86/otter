@@ -14,9 +14,7 @@
 
 package otter
 
-import (
-	"github.com/maypok86/otter/v2/internal/generated/node"
-)
+import "unsafe"
 
 // reason represents the reason for writing the item to the cache.
 type reason uint8
@@ -31,23 +29,13 @@ const (
 	reconcileReason
 )
 
-// task is a set of information to update the cache:
-// node, reason for write, difference after node weight change, etc.
+// A task records a write for maintenance. Both nodes share the cache's Kind, so
+// runTask can restore their interfaces from the pointers alone.
 type task struct {
-	n           node.Node
-	old         node.Node
+	n           unsafe.Pointer
+	old         unsafe.Pointer
 	writeReason reason
 	// quiet reports an update that is not an access: the completion of a refresh, whose
 	// request was counted by the read that started it.
 	quiet bool
-}
-
-// node returns the node contained in the task. If node was not specified, it returns nil.
-func (t *task) node() node.Node {
-	return t.n
-}
-
-// oldNode returns the old node contained in the task. If old node was not specified, it returns nil.
-func (t *task) oldNode() node.Node {
-	return t.old
 }
