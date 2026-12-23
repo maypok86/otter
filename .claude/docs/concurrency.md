@@ -75,14 +75,21 @@ link methods at all.
 
 ## Read path
 
-`GetIfPresent` → `getNode`: lock-free `hashmap.Get`, `HasExpired`, then loads the value once,
-recalculates the deadline from it (`calcExpiresAtAfterRead`: `ExpireAfterRead`, then a CAS on
-`expiresAt`, refused if the entry expired while the calculator ran or if the node no longer
-stores that value; skipped for `ExpiryCreating` and `ExpiryWriting`, whose reads keep it, see
-`withReadExpiry`), and `afterRead` offers the node to the lossy read buffer. A full buffer
-drops the access; it never blocks. The read returns the value it loaded, so it comes before an
-in-place update that replaces the value while the calculator runs, and the update's deadline
-stands (see `design-decisions.md`).
+`GetIfPresent` never starts a refresh. Without expiration it calls `hashmap.Get` directly,
+without reading the clock. With expiration it reads the clock and calls `getNode`, which
+checks `HasExpired` after `hashmap.Get`. Both lookups are lock-free. If the key is absent,
+`onLookupMiss` records the miss and resumes pending maintenance. An expired node also counts
+as a miss, but `getNode` schedules maintenance to remove it.
+
+On a hit both paths load the value once and call `afterRead`. For bounded caches `afterRead`
+offers the node to the lossy read buffer. A full buffer drops the access; it never blocks.
+
+When `withReadExpiry` is set, `getNode` recalculates the deadline before `afterRead`.
+`calcExpiresAtAfterRead` passes the loaded value to `ExpireAfterRead`, then tries a CAS on
+`expiresAt` unless the entry expired or the node no longer stores that value. The read returns
+the value it loaded, so it comes before an in-place update that replaces the value while the
+calculator runs, and the update's deadline stands (see `design-decisions.md`). `ExpiryCreating`
+and `ExpiryWriting` keep the deadline on reads and skip this step.
 
 ## Write path
 

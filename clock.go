@@ -156,9 +156,9 @@ func (c *realSource) Sleep(duration time.Duration) {
 func (c *realSource) ProcessTick() {}
 
 // CoarseClock is a Clock that reads the time once per resolution in a separate goroutine and
-// returns the time it read last. A cache with expiration or refresh reads its clock on every
-// operation, and reading the precise time is a large part of a read from such a cache. Reading a
-// CoarseClock costs about as much as reading a variable.
+// returns the time it read last. Reading the precise time can account for much of the cost
+// of checking for expiration or refresh. Reading a CoarseClock costs about as much as reading
+// a variable. GetIfPresent never starts a refresh, so it only needs the clock for expiration.
 //
 // In exchange, the time lags behind by up to the resolution, and by more when the goroutine
 // cannot run in time. So an entry may expire or become refreshable up to that much earlier or
