@@ -1009,11 +1009,9 @@ func TestCache_CornerCases(t *testing.T) {
 	t.Run("invalidTask", func(t *testing.T) {
 		t.Parallel()
 
-		c := &Cache[int, int]{
-			cache: &cache[int, int]{},
-		}
+		c := Must(&Options[int, int]{MaximumSize: 10})
 
-		require.Panics(t, func() {
+		require.PanicsWithValue(t, "Invalid task type: 0", func() {
 			c.cache.runTask(&task{
 				writeReason: unknownReason,
 			})
@@ -2088,6 +2086,29 @@ func testReadExtendsDeadline[V any](t *testing.T, v V) {
 	entry, ok := c.GetEntryQuietly(1)
 	require.True(t, ok)
 	require.Equal(t, time.Minute, entry.ExpiresAfter(), "the read did not extend the deadline")
+}
+
+func TestCache_ReplayBufferedReplacement(t *testing.T) {
+	t.Parallel()
+
+	// A string starts inline. Its first update replaces the node with a boxed
+	// one before maintenance has seen either node.
+	c := Must(&Options[int, string]{
+		MaximumSize: 10,
+		Executor:    func(func()) {},
+	})
+	c.Set(1, "old")
+	c.Set(1, "new")
+	c.Set(2, "removed")
+	c.Invalidate(2)
+	runtime.GC()
+	c.CleanUp()
+
+	value, ok := c.GetIfPresent(1)
+	require.True(t, ok)
+	require.Equal(t, "new", value)
+	require.Equal(t, 1, c.EstimatedSize())
+	validateCache(t, c)
 }
 
 // GetIfPresent never starts a refresh. Only expiration needs the current time.

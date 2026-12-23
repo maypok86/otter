@@ -187,3 +187,27 @@ func TestSketch_HeavyHitters(t *testing.T) {
 		}
 	}
 }
+
+func TestSketch_FrequencyMatchesCounters(t *testing.T) {
+	t.Parallel()
+
+	s := newSketch[int]()
+	s.ensureCapacity(256)
+	// Independent counter values let any of the four rows determine the minimum.
+	rng := rand.New(rand.NewPCG(1, 2))
+	for i := range s.table {
+		s.table[i] = rng.Uint64()
+	}
+	for key := range 4096 {
+		hash := s.hash(key)
+		block := (hash & s.blockMask) << 3
+		h := rehash(hash)
+		want := uint64(15)
+		for row := range uint64(4) {
+			word := s.table[block+2*row+(h&1)]
+			want = min(want, word>>(4*((h>>1)&15))&15)
+			h >>= 8
+		}
+		require.Equal(t, want, s.frequency(key))
+	}
+}
