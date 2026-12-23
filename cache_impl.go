@@ -1674,11 +1674,20 @@ func (c *cache[K, V]) afterDelete(deleted node.Node, cause DeletionCause, alread
 
 // afterDeletePolicies hands a removal to the policies.
 func (c *cache[K, V]) afterDeletePolicies(deleted node.Node, alreadyLocked bool) {
-	t := newTask(deleted, nil, deleteReason)
 	if alreadyLocked {
-		c.runTask(t)
-	} else {
-		c.afterWriteTask(t)
+		c.removeFromPolicies(deleted)
+		return
+	}
+	c.afterWriteTask(newTask(deleted, nil, deleteReason))
+}
+
+// removeFromPolicies runs under evictionMutex, either directly in InvalidateAll or on task replay.
+func (c *cache[K, V]) removeFromPolicies(n node.Node) {
+	if c.withExpiration {
+		c.timerWheel.Unschedule(n)
+	}
+	if c.withEviction {
+		c.evictionPolicy.makeDead(n)
 	}
 }
 
@@ -2277,12 +2286,7 @@ func (c *cache[K, V]) runTask(t *task) {
 			c.timerWheel.Schedule(n)
 		}
 	case deleteReason:
-		if c.withExpiration {
-			c.timerWheel.Unschedule(n)
-		}
-		if c.withEviction {
-			c.evictionPolicy.makeDead(n)
-		}
+		c.removeFromPolicies(n)
 	default:
 		panic(fmt.Sprintf("Invalid task type: %d", t.writeReason))
 	}
