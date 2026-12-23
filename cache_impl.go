@@ -309,13 +309,28 @@ func (c *cache[K, V]) has(key K) bool {
 
 // GetIfPresent returns the value associated with the key in this cache.
 func (c *cache[K, V]) GetIfPresent(key K) (V, bool) {
-	nowNano := c.clock.NowNano()
-	n, value := c.getNode(key, nowNano)
+	// A plain lookup never starts a refresh. Without expiration it needs
+	// neither the clock nor the node's expiration and read-expiry checks.
+	if c.withExpiration {
+		n, value := c.getNode(key, c.clock.NowNano())
+		return value, n != nil
+	}
+	n := c.hashmap.Get(key)
 	if n == nil {
+		c.onLookupMiss()
 		return zeroValue[V](), false
 	}
-
+	value := c.nodeManager.Value(n)
+	c.afterRead(n, true)
 	return value, true
+}
+
+// onLookupMiss also resumes maintenance if an earlier drain left work behind.
+func (c *cache[K, V]) onLookupMiss() {
+	c.stats.RecordMisses(1)
+	if c.drainStatus.Load() == required {
+		c.scheduleDrainBuffers()
+	}
 }
 
 // getNode returns the node associated with the key in this cache, and its value. The value is
@@ -324,10 +339,7 @@ func (c *cache[K, V]) GetIfPresent(key K) (V, bool) {
 func (c *cache[K, V]) getNode(key K, nowNano int64) (n node.Node, value V) {
 	n = c.hashmap.Get(key)
 	if n == nil {
-		c.stats.RecordMisses(1)
-		if c.drainStatus.Load() == required {
-			c.scheduleDrainBuffers()
-		}
+		c.onLookupMiss()
 		return nil, value
 	}
 	if n.HasExpired(nowNano) {

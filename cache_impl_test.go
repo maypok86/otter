@@ -2110,3 +2110,42 @@ func TestCache_ReplayBufferedReplacement(t *testing.T) {
 	require.Equal(t, 1, c.EstimatedSize())
 	validateCache(t, c)
 }
+
+// GetIfPresent never starts a refresh. Only expiration needs the current time.
+func TestGetIfPresent_ClockOnlyForExpiration(t *testing.T) {
+	t.Parallel()
+	for _, expiry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expiry=%t", expiry), func(t *testing.T) {
+			t.Parallel()
+
+			clock := &countingClock{nonTickingClock: newNonTickingClock()}
+			opts := &Options[int, int]{
+				Clock:             clock,
+				RefreshCalculator: RefreshWriting[int, int](time.Second),
+				Executor:          func(f func()) { f() },
+			}
+			if expiry {
+				opts.ExpiryCalculator = ExpiryWriting[int, int](2 * time.Second)
+			}
+			c := Must(opts)
+			defer c.StopAllGoroutines()
+			c.Set(1, 42)
+			clock.Sleep(time.Second)
+			before := clock.calls.Load()
+			v, ok := c.GetIfPresent(1)
+			require.True(t, ok)
+			require.Equal(t, 42, v)
+			v, ok = c.GetIfPresent(2)
+			require.False(t, ok)
+			require.Zero(t, v)
+			if !expiry {
+				require.Equal(t, before, clock.calls.Load())
+				return
+			}
+			clock.Sleep(time.Second)
+			v, ok = c.GetIfPresent(1)
+			require.False(t, ok)
+			require.Zero(t, v)
+		})
+	}
+}
