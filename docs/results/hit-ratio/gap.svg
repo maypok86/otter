@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 391" role="img" aria-labelledby="title">
+<title id="title">Mean gap to optimal in percentage points. Lower is better.</title>
+<rect width="100%" height="100%" fill="white"/>
+<g font-family="Arial, sans-serif" font-size="17" fill="#172f3a">
+<text x="12" y="30" font-weight="bold">Cache</text>
+<text x="12" y="74">otter-hotter</text>
+<text x="12" y="116">otter</text>
+<text x="12" y="158">theine</text>
+<text x="12" y="200">ristretto</text>
+<text x="12" y="242">arc</text>
+<text x="12" y="284">lru</text>
+<text x="12" y="326">sturdyc</text>
+<text x="178" y="30" text-anchor="middle" font-weight="bold">Zipf</text>
+<rect x="137" y="48" width="82" height="40" rx="4" fill="#a9e1c7"/>
+<text x="178" y="74" text-anchor="middle" font-weight="normal">6.04</text>
+<rect x="137" y="90" width="82" height="40" rx="4" fill="#aae1c7"/>
+<text x="178" y="116" text-anchor="middle" font-weight="normal">6.35</text>
+<rect x="137" y="132" width="82" height="40" rx="4" fill="#aae1c7"/>
+<text x="178" y="158" text-anchor="middle" font-weight="normal">6.22</text>
+<rect x="137" y="174" width="82" height="40" rx="4" fill="#c3e6ca"/>
+<text x="178" y="200" text-anchor="middle" font-weight="normal">10.44</text>
+<rect x="137" y="216" width="82" height="40" rx="4" fill="#a5e0c7"/>
+<text x="178" y="242" text-anchor="middle" font-weight="bold">5.49</text>
+<rect x="137" y="258" width="82" height="40" rx="4" fill="#d8eacc"/>
+<text x="178" y="284" text-anchor="middle" font-weight="normal">14.12</text>
+<rect x="137" y="300" width="82" height="40" rx="4" fill="#eceece"/>
+<text x="178" y="326" text-anchor="middle" font-weight="normal">17.49</text>
+<text x="262" y="30" text-anchor="middle" font-weight="bold">S3</text>
+<rect x="221" y="48" width="82" height="40" rx="4" fill="#dcebcc"/>
+<text x="262" y="74" text-anchor="middle" font-weight="bold">14.72</text>
+<rect x="221" y="90" width="82" height="40" rx="4" fill="#dcebcc"/>
+<text x="262" y="116" text-anchor="middle" font-weight="normal">14.81</text>
+<rect x="221" y="132" width="82" height="40" rx="4" fill="#dcebcc"/>
+<text x="262" y="158" text-anchor="middle" font-weight="normal">14.81</text>
+<rect x="221" y="174" width="82" height="40" rx="4" fill="#fbe9c6"/>
+<text x="262" y="200" text-anchor="middle" font-weight="normal">21.98</text>
+<rect x="221" y="216" width="82" height="40" rx="4" fill="#fbebc9"/>
+<text x="262" y="242" text-anchor="middle" font-weight="normal">21.39</text>
+<rect x="221" y="258" width="82" height="40" rx="4" fill="#f7ad89"/>
+<text x="262" y="284" text-anchor="middle" font-weight="normal">36.05</text>
+<rect x="221" y="300" width="82" height="40" rx="4" fill="#f6a480"/>
+<text x="262" y="326" text-anchor="middle" font-weight="normal">38.11</text>
+<text x="346" y="30" text-anchor="middle" font-weight="bold">DS1</text>
+<rect x="305" y="48" width="82" height="40" rx="4" fill="#9adec6"/>
+<text x="346" y="74" text-anchor="middle" font-weight="bold">3.55</text>
+<rect x="305" y="90" width="82" height="40" rx="4" fill="#9bdec6"/>
+<text x="346" y="116" text-anchor="middle" font-weight="normal">3.68</text>
+<rect x="305" y="132" width="82" height="40" rx="4" fill="#9ddfc6"/>
+<text x="346" y="158" text-anchor="middle" font-weight="normal">4.06</text>
+<rect x="305" y="174" width="82" height="40" rx="4" fill="#b3e3c8"/>
+<text x="346" y="200" text-anchor="middle" font-weight="normal">7.79</text>
+<rect x="305" y="216" width="82" height="40" rx="4" fill="#f5f0ce"/>
+<text x="346" y="242" text-anchor="middle" font-weight="normal">19.07</text>
+<rect x="305" y="258" width="82" height="40" rx="4" fill="#f9d5b3"/>
+<text x="346" y="284" text-anchor="middle" font-weight="normal">26.52</text>
+<rect x="305" y="300" width="82" height="40" rx="4" fill="#fadebc"/>
+<text x="346" y="326" text-anchor="middle" font-weight="normal">24.47</text>
+<text x="430" y="30" text-anchor="middle" font-weight="bold">P8</text>
+<rect x="389" y="48" width="82" height="40" rx="4" fill="#dcebcc"/>
+<text x="430" y="74" text-anchor="middle" font-weight="bold">14.67</text>
+<rect x="389" y="90" width="82" height="40" rx="4" fill="#eeeece"/>
+<text x="430" y="116" text-anchor="middle" font-weight="normal">17.76</text>
+<rect x="389" y="132" width="82" height="40" rx="4" fill="#e7edcd"/>
+<text x="430" y="158" text-anchor="middle" font-weight="normal">16.69</text>
+<rect x="389" y="174" width="82" height="40" rx="4" fill="#fbf1cf"/>
+<text x="430" y="200" text-anchor="middle" font-weight="normal">20.05</text>
+<rect x="389" y="216" width="82" height="40" rx="4" fill="#fbe9c7"/>
+<text x="430" y="242" text-anchor="middle" font-weight="normal">21.93</text>
+<rect x="389" y="258" width="82" height="40" rx="4" fill="#f9c9a6"/>
+<text x="430" y="284" text-anchor="middle" font-weight="normal">29.43</text>
+<rect x="389" y="300" width="82" height="40" rx="4" fill="#f8be9a"/>
+<text x="430" y="326" text-anchor="middle" font-weight="normal">32.09</text>
+<text x="514" y="30" text-anchor="middle" font-weight="bold">Glimpse</text>
+<rect x="473" y="48" width="82" height="40" rx="4" fill="#94ddc5"/>
+<text x="514" y="74" text-anchor="middle" font-weight="bold">2.58</text>
+<rect x="473" y="90" width="82" height="40" rx="4" fill="#94ddc5"/>
+<text x="514" y="116" text-anchor="middle" font-weight="bold">2.59</text>
+<rect x="473" y="132" width="82" height="40" rx="4" fill="#c3e6ca"/>
+<text x="514" y="158" text-anchor="middle" font-weight="normal">10.47</text>
+<rect x="473" y="174" width="82" height="40" rx="4" fill="#bbe4c9"/>
+<text x="514" y="200" text-anchor="middle" font-weight="normal">9.08</text>
+<rect x="473" y="216" width="82" height="40" rx="4" fill="#eaeecd"/>
+<text x="514" y="242" text-anchor="middle" font-weight="normal">17.12</text>
+<rect x="473" y="258" width="82" height="40" rx="4" fill="#f9d7b5"/>
+<text x="514" y="284" text-anchor="middle" font-weight="normal">26.00</text>
+<rect x="473" y="300" width="82" height="40" rx="4" fill="#fadcb9"/>
+<text x="514" y="326" text-anchor="middle" font-weight="normal">24.95</text>
+<text x="598" y="30" text-anchor="middle" font-weight="bold">OLTP</text>
+<rect x="557" y="48" width="82" height="40" rx="4" fill="#d3e9cb"/>
+<text x="598" y="74" text-anchor="middle" font-weight="bold">13.15</text>
+<rect x="557" y="90" width="82" height="40" rx="4" fill="#d7eacc"/>
+<text x="598" y="116" text-anchor="middle" font-weight="normal">13.98</text>
+<rect x="557" y="132" width="82" height="40" rx="4" fill="#daebcc"/>
+<text x="598" y="158" text-anchor="middle" font-weight="normal">14.35</text>
+<rect x="557" y="174" width="82" height="40" rx="4" fill="#fadfbd"/>
+<text x="598" y="200" text-anchor="middle" font-weight="normal">24.12</text>
+<rect x="557" y="216" width="82" height="40" rx="4" fill="#ddebcc"/>
+<text x="598" y="242" text-anchor="middle" font-weight="normal">14.89</text>
+<rect x="557" y="258" width="82" height="40" rx="4" fill="#fbefcd"/>
+<text x="598" y="284" text-anchor="middle" font-weight="normal">20.37</text>
+<rect x="557" y="300" width="82" height="40" rx="4" fill="#fadbb9"/>
+<text x="598" y="326" text-anchor="middle" font-weight="normal">25.07</text>
+<text x="682" y="30" text-anchor="middle" font-weight="bold">Scarab</text>
+<rect x="641" y="48" width="82" height="40" rx="4" fill="#b6e4c9"/>
+<text x="682" y="74" text-anchor="middle" font-weight="bold">8.27</text>
+<rect x="641" y="90" width="82" height="40" rx="4" fill="#c8e7ca"/>
+<text x="682" y="116" text-anchor="middle" font-weight="normal">11.36</text>
+<rect x="641" y="132" width="82" height="40" rx="4" fill="#c7e7ca"/>
+<text x="682" y="158" text-anchor="middle" font-weight="normal">11.11</text>
+<rect x="641" y="174" width="82" height="40" rx="4" fill="#e1eccd"/>
+<text x="682" y="200" text-anchor="middle" font-weight="normal">15.51</text>
+<rect x="641" y="216" width="82" height="40" rx="4" fill="#bae4c9"/>
+<text x="682" y="242" text-anchor="middle" font-weight="normal">8.95</text>
+<rect x="641" y="258" width="82" height="40" rx="4" fill="#c7e7ca"/>
+<text x="682" y="284" text-anchor="middle" font-weight="normal">11.20</text>
+<rect x="641" y="300" width="82" height="40" rx="4" fill="#dcebcc"/>
+<text x="682" y="326" text-anchor="middle" font-weight="normal">14.74</text>
+<text x="766" y="30" text-anchor="middle" font-weight="bold">Mixed</text>
+<rect x="725" y="48" width="82" height="40" rx="4" fill="#88dac4"/>
+<text x="766" y="74" text-anchor="middle" font-weight="bold">0.43</text>
+<rect x="725" y="90" width="82" height="40" rx="4" fill="#94ddc5"/>
+<text x="766" y="116" text-anchor="middle" font-weight="normal">2.54</text>
+<rect x="725" y="132" width="82" height="40" rx="4" fill="#9cdfc6"/>
+<text x="766" y="158" text-anchor="middle" font-weight="normal">3.92</text>
+<rect x="725" y="174" width="82" height="40" rx="4" fill="#cee8cb"/>
+<text x="766" y="200" text-anchor="middle" font-weight="normal">12.42</text>
+<rect x="725" y="216" width="82" height="40" rx="4" fill="#fbf0ce"/>
+<text x="766" y="242" text-anchor="middle" font-weight="normal">20.18</text>
+<rect x="725" y="258" width="82" height="40" rx="4" fill="#fbf1cf"/>
+<text x="766" y="284" text-anchor="middle" font-weight="normal">20.11</text>
+<rect x="725" y="300" width="82" height="40" rx="4" fill="#b7e4c9"/>
+<text x="766" y="326" text-anchor="middle" font-weight="normal">8.42</text>
+<text x="850" y="30" text-anchor="middle" font-weight="bold">Mean</text>
+<rect x="809" y="48" width="82" height="40" rx="4" fill="#b4e3c8"/>
+<text x="850" y="74" text-anchor="middle" font-weight="bold">7.93</text>
+<rect x="809" y="90" width="82" height="40" rx="4" fill="#bbe5c9"/>
+<text x="850" y="116" text-anchor="middle" font-weight="normal">9.13</text>
+<rect x="809" y="132" width="82" height="40" rx="4" fill="#c1e6ca"/>
+<text x="850" y="158" text-anchor="middle" font-weight="normal">10.20</text>
+<rect x="809" y="174" width="82" height="40" rx="4" fill="#dfebcc"/>
+<text x="850" y="200" text-anchor="middle" font-weight="normal">15.17</text>
+<rect x="809" y="216" width="82" height="40" rx="4" fill="#e4edcd"/>
+<text x="850" y="242" text-anchor="middle" font-weight="normal">16.13</text>
+<rect x="809" y="258" width="82" height="40" rx="4" fill="#fae4c2"/>
+<text x="850" y="284" text-anchor="middle" font-weight="normal">22.98</text>
+<rect x="809" y="300" width="82" height="40" rx="4" fill="#fae4c1"/>
+<text x="850" y="326" text-anchor="middle" font-weight="normal">23.17</text>
+<path d="M 808 10 V 341" stroke="#355869" stroke-width="2"/>
+<defs><linearGradient id="scale"><stop stop-color="#85dac4"/><stop offset=".5" stop-color="#fbf1cf"/><stop offset="1" stop-color="#f69c78"/></linearGradient></defs>
+<text x="12" y="372" font-size="15">Gap to optimal (percentage points)</text>
+<text x="264" y="372" font-size="15">0</text><rect x="282" y="361" width="172" height="12" rx="3" fill="url(#scale)"/><text x="462" y="372" font-size="15">40</text>
+<text x="890" y="372" text-anchor="end" font-size="15">Lower is better</text></g></svg>

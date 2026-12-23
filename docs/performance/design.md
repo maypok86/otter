@@ -54,19 +54,43 @@ The reordering of expiration may be discarded by the read buffer if it is full o
 
 ## Eviction (Size-based eviction)
 
-Otter uses the [adaptive W-TinyLfu](https://dl.acm.org/citation.cfm?id=3274816) policy to provide a [near optimal hit rate](https://maypok86.github.io/otter/performance/hit-ratio/). The access queue is split into two spaces: an admission window that evicts to the main spaces if accepted by the TinyLfu policy. TinyLfu estimates the frequency of the window's victim and the main's victim, choosing to retain the entry with the highest historic usage. The frequency counts are stored in a 4-bit CountMinSketch, which requires 8 bytes per cache entry to be accurate. This configuration enables the cache to evict based on frequency and recency in O(1) time and with a small footprint.
+Otter offers two [eviction policies](../user-guide/v2/features/eviction.md#choosing-an-eviction-policy). Both use the same hash table, maintenance buffers and expiration wheel. See the [hit ratio charts](hit-ratio.md) for a comparison.
 
-### Adaptivity
+### Adaptive W-TinyLFU
+
+Otter defaults to [adaptive W-TinyLFU](https://doi.org/10.1145/3274808.3274816). The access queue is split into two spaces: an admission window that evicts to the main spaces if accepted by the TinyLFU policy. TinyLFU estimates the frequency of the window's victim and the main's victim, choosing to retain the entry with the highest historic usage. The frequency counts are stored in a 4-bit CountMinSketch, which requires 8 bytes per cache entry to be accurate. This configuration enables the cache to evict based on frequency and recency in O(1) time and with a small footprint.
+
+#### Adaptivity
 
 The size of the admission window and main space are dynamically determined based on the workload characteristics. A large window is favored if recency-biased and a smaller one by frequency-biased. Otter uses hill climbing to sample the hit rate, adjust, and configure itself to the optimal balance.
 
-### Fastpath
+#### Fastpath
 
 When the cache is below 50% of its maximum capacity the eviction policy is not yet fully enabled. The frequency sketch is not initialized to reduce the memory footprint, as the cache might be given an artificially high threshold. Access is not recorded, unless required by another feature, to avoid contention on the read buffer and replaying the accesses when draining.
 
-### HashDoS protection
+#### HashDoS protection
 
-When the keys have the same hash code, or hash to the same locations, the collisions could be exploited to degrade performance. An attack on TinyLFU is to use a collision to artificially raise the estimated frequency of the eviction policy's victim. This results in all new arrivals being rejected by the frequency filter, thereby making the cache ineffective. A solution is to introduce a small amount of jitter so that the decision is non-deterministic. This is done by randomly admitting ~1% of the rejected candidates that have a moderate frequency.
+Collisions in the frequency sketch can inflate the estimated popularity of an entry. To keep this from repeatedly blocking admission, W-TinyLFU gives a candidate that loses the frequency comparison a 1 in 128 chance of admission if its estimated frequency is at least six.
+
+This admission rule applies only to W-TinyLFU. Both policies use Otter's randomly seeded hash table. Hotter also samples residents at random, but once it has selected a sample, the scores determine which entry leaves.
+
+### Hotter
+
+With `EvictionPolicy: otter.Hotter`, the policy estimates how many hits an entry could earn per unit of extra waiting time. It measures time in events processed by cache maintenance. A return ends a wait with a hit. Eviction ends it without a hit. Otter adapts the [M+ policy from Hotter](https://github.com/AlexeyKupershtokh/hotter/tree/289e5f7d79a14d168306316535ccb4786a078c7c) to its own map and maintenance buffers.
+
+Hotter fits two return curves in 4 KiB. New entries start on the first curve. A hit after a gap longer than both one event and a quarter of the FIFO window closes the current interval on its original curve and moves future intervals to the second curve. Rapid hits can raise the sketch estimate, but the resident counter earns an extra increment only after a gap longer than one sixteenth of the capacity. When the histories suggest a second pass over a batch, Hotter drops the extra protection for residents until the next fit.
+
+After twice the capacity in buffered hits without an insertion, removal or node replacement, the model records the first two hits per key and then every sixteenth. Replacements interrupt this run. If membership stays stable for twice the capacity in model events, established keys can still be sampled once in eight. In-place updates arrive through Otter's read buffer. Sampling leaves cache statistics and expiration processing unchanged.
+
+The [Hotter guide](https://alexeykupershtokh.github.io/hotter/guide.html) traces the design to the following work.
+
+- **How long should a key wait?** Grosof and Cordwell's CMU project report [Reuse-Based Adaptive Caching](https://www.cs.cmu.edu/afs/cs/academic/class/15740-s18/www/report/adaptive_caching) applies the Gittins index to cache replacement. Hotter estimates the best ratio of expected hits to expected waiting time across several possible deadlines.
+- **Which entries should compete?** [LHD and RankCache](https://www.usenix.org/conference/nsdi18/presentation/beckmann) connect hit density with sampled eviction. Hotter compares the outgoing window entry with up to 15 sampled slots, so it avoids sorting the cache on each eviction.
+- **How do new entries get a chance?** [S3-FIFO](https://www.cs.cmu.edu/~rvinayak/papers/s3-fifo-sosp-2023-fifo-queues-are-all-you-need-for-cache-eviction.pdf) uses a small FIFO to filter short-lived entries. Hotter gives new entries a short FIFO window. Hits update their scores without moving them to the back.
+- **How does the policy remember popularity?** [TinyLFU](https://arxiv.org/abs/1512.00727) uses recent frequency to guide admission. Hotter estimates it with a [Count-Min Sketch](https://archive.dimacs.rutgers.edu/TechnicalReports/abstracts/2003/2003-20.html) and [conservative updates](https://web.cs.ucla.edu/~varghese/research/newdirectionstrafficmeasurementACMTOCS2003.pdf). Of the four two-bit counters for a key, only those tied for the minimum are incremented, up to saturation.
+- **What adapts?** [Adaptive Software Cache Management](https://doi.org/10.1145/3274808.3274816) studies how to balance recency and frequency by changing the window size. Hotter keeps the window fraction fixed. It changes how strongly it protects residents based on how often long waits cluster at similar ages and how often hits find a resident's four-bit counter at its maximum.
+
+The combined score and the rule for adjusting protection are Hotter's own heuristics. The papers do not establish an optimality guarantee for this combination.
 
 ## Code generation
 

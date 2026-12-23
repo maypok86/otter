@@ -4,6 +4,7 @@ set -eo pipefail
 
 caches=(
   "otter"
+  "otter-hotter"
   "theine"
   "ristretto"
   "phuslu"
