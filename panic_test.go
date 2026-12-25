@@ -1914,3 +1914,144 @@ func TestCache_GoexitInStatsRecorderStillUpdatesThePolicies(t *testing.T) {
 		})
 	}
 }
+
+// readForAdoption reads the clock under the key's bucket lock after the load call has been
+// registered. If the clock panics or calls runtime.Goexit there, the call (and any earlier calls
+// registered by BulkGet) must be abandoned so that waiters and later loads do not block forever.
+func TestCache_ClockFailureDuringAdoption(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	for _, goexit := range []bool{false, true} {
+		for _, bulk := range []bool{false, true} {
+			name := fmt.Sprintf("goexit=%v, bulk=%v", goexit, bulk)
+			base := newNonTickingClock()
+			var (
+				c          *Cache[int, int]
+				failNext   atomic.Bool
+				calls      atomic.Int64
+				adoptReads atomic.Int64
+				inAdopt    = make(chan struct{})
+				release    = make(chan struct{})
+			)
+			clock := &hookClock{
+				nonTickingClock: base,
+				onNow: func() int64 {
+					if failNext.Load() {
+						// For BulkGet with two expired keys, let the first readForAdoption
+						// refuse adoption so its call sits in toLoadCalls, then fail on the
+						// second key's readForAdoption.
+						if (!bulk || adoptReads.Add(1) == 2) && failNext.CompareAndSwap(true, false) {
+							close(inAdopt)
+							<-release
+							if goexit {
+								runtime.Goexit()
+							}
+							panic("clock boom")
+						}
+						return base.NowNano()
+					}
+					if bulk && calls.Add(1) == 2 {
+						t0 := base.NowNano()
+						c.Set(1, 1)
+						c.Set(2, 2)
+						base.Sleep(2 * time.Minute)
+						failNext.Store(true)
+						return t0
+					}
+					return base.NowNano()
+				},
+			}
+			var hooked atomic.Bool
+			recorder := &callbackRecorder{
+				onMiss: func() {
+					if !bulk && hooked.CompareAndSwap(false, true) {
+						c.Set(1, 1)
+						base.Sleep(2 * time.Minute)
+						failNext.Store(true)
+					}
+				},
+			}
+			c = Must(&Options[int, int]{
+				Clock:            clock,
+				ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+				StatsRecorder:    recorder,
+				Executor:         func(func()) {},
+			})
+			cache := c
+			t.Cleanup(func() { cache.StopAllGoroutines() })
+
+			load10 := LoaderFunc[int, int](func(context.Context, int) (int, error) {
+				return 10, nil
+			})
+			bulkLoad := BulkLoaderFunc[int, int](func(_ context.Context, keys []int) (map[int]int, error) {
+				res := make(map[int]int, len(keys))
+				for _, k := range keys {
+					res[k] = k * 10
+				}
+				return res, nil
+			})
+
+			keys := []int{1}
+			if bulk {
+				keys = []int{1, 2}
+			}
+			done := make(chan any, 1)
+			go func() {
+				var panicked any
+				run := func() {
+					defer func() {
+						panicked = recover()
+					}()
+					if bulk {
+						_, _ = c.BulkGet(ctx, keys, bulkLoad)
+						return
+					}
+					_, _ = c.Get(ctx, 1, load10)
+				}
+				if goexit {
+					runExiting(run)
+				} else {
+					run()
+				}
+				done <- panicked
+			}()
+
+			<-inAdopt
+			waiterErr := make(chan error, 1)
+			go func() {
+				if bulk {
+					// Joins both registered calls before blocking in waitContext.
+					_, err := c.BulkGet(ctx, keys, bulkLoad)
+					waiterErr <- err
+					return
+				}
+				_, err := c.Get(ctx, 1, load10)
+				waiterErr <- err
+			}()
+			waitForJoinedLoad(t)
+			close(release)
+
+			panicked := <-done
+			if goexit {
+				require.Nil(t, panicked, name)
+			} else {
+				require.Equal(t, "clock boom", panicked, name)
+			}
+			require.False(t, failNext.Load(), "%s: clock failure was not triggered", name)
+
+			err := <-waiterErr
+			if goexit {
+				require.ErrorIs(t, err, errLoaderExited, name)
+			} else {
+				require.ErrorContains(t, err, "clock boom", name)
+			}
+			for _, k := range keys {
+				require.Nil(t, c.cache.singleflight.getCall(k), "%s: key %d call left registered", name, k)
+				v, err := c.Get(ctx, k, load10)
+				require.NoError(t, err, name)
+				require.Equal(t, 10, v, name)
+			}
+		}
+	}
+}

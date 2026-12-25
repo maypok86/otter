@@ -4796,3 +4796,161 @@ func TestCache_GetJoinsQueuedRefreshOfAbsentKey(t *testing.T) {
 	require.Equal(t, uint64(1), tl.loads.Load())
 	runQueue()
 }
+
+// A load that wins its call slot and re-checks the map must read the clock under the bucket lock,
+// not reuse the timestamp from before the miss: an entry written in between may have already
+// expired by then, and a Refresh that starts after the expiration can join the load before
+// readForAdoption runs. Adopting the expired entry would return it to the Refresh without calling
+// the loader and leave the key absent.
+func TestCache_AdoptionDoesNotTakeExpiredEntry(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("Refresh joining Get", func(t *testing.T) {
+		t.Parallel()
+
+		clock := newNonTickingClock()
+		c := Must(&Options[int, int]{
+			Clock:             clock,
+			ExpiryCalculator:  ExpiryWriting[int, int](time.Minute),
+			RefreshCalculator: RefreshWriting[int, int](time.Hour),
+			// Keep the expired entry in the hash table so readForAdoption sees it.
+			Executor: func(func()) {},
+		})
+		defer c.StopAllGoroutines()
+		c.cache.singleflight.init()
+
+		// A Get misses key 1 at t0.
+		t0 := clock.NowNano()
+		require.Nil(t, c.cache.getNodeQuietly(1, t0))
+
+		// Key 1 is written and then expires before the Get reaches readForAdoption.
+		c.Set(1, 1)
+		clock.Sleep(2 * time.Minute)
+		_, ok := c.GetIfPresent(1)
+		require.False(t, ok)
+
+		// The Get claims the call slot, and a Refresh called after the expiration joins it
+		// because the entry has expired under the current clock.
+		cl, shouldLoad := c.cache.singleflight.startLoad(1, t0)
+		require.True(t, shouldLoad)
+		refreshed := c.Refresh(ctx, 1, newTestLoader[int, int](func(context.Context, int) (int, error) {
+			return 2, nil
+		}))
+
+		// readForAdoption must see that key 1 has expired under the current clock and refuse
+		// to adopt it, so the Get loads the fresh value for itself and the joined Refresh.
+		value, expiresAt, live := c.cache.readForAdoption(cl, t0)
+		if live != nil {
+			c.cache.singleflight.adopt(cl, value, expiresAt, live)
+		} else {
+			err := c.cache.singleflight.doCall(ctx, cl, func(context.Context, int) (int, error) {
+				return 2, nil
+			})
+			require.NoError(t, err)
+		}
+
+		res := <-refreshed
+		require.NoError(t, res.Err)
+		require.Equal(t, 2, res.Value)
+		got, ok := c.GetIfPresent(1)
+		require.True(t, ok)
+		require.Equal(t, 2, got)
+	})
+
+	t.Run("Get end to end", func(t *testing.T) {
+		t.Parallel()
+
+		clock := newNonTickingClock()
+		var c *Cache[int, int]
+		var hooked atomic.Bool
+		recorder := &callbackRecorder{
+			onMiss: func() {
+				if hooked.CompareAndSwap(false, true) {
+					// Between getNode missing at t0 and loadOrJoin running, key 1 is written
+					// and expires.
+					c.Set(1, 1)
+					clock.Sleep(2 * time.Minute)
+				}
+			},
+		}
+		c = Must(&Options[int, int]{
+			Clock:            clock,
+			ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+			StatsRecorder:    recorder,
+			Executor:         func(func()) {},
+		})
+		defer c.StopAllGoroutines()
+
+		tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+			return 2, nil
+		})
+		v, err := c.Get(ctx, 1, tl)
+		require.NoError(t, err)
+		require.Equal(t, 2, v)
+		require.Equal(t, uint64(1), tl.loads.Load())
+		got, ok := c.GetIfPresent(1)
+		require.True(t, ok)
+		require.Equal(t, 2, got)
+	})
+
+	t.Run("BulkGet end to end", func(t *testing.T) {
+		t.Parallel()
+
+		base := newNonTickingClock()
+		var c *Cache[int, int]
+		var calls atomic.Int64
+		clock := &hookClock{
+			nonTickingClock: base,
+			onNow: func() int64 {
+				// Call 1 is BulkGet's lookup time; call 2 is bulkLoadOrJoin's nowNano.
+				// Write key 1 at t0 and advance past its deadline before startLoad runs.
+				if calls.Add(1) == 2 {
+					t0 := base.NowNano()
+					c.Set(1, 1)
+					base.Sleep(2 * time.Minute)
+					return t0
+				}
+				return base.NowNano()
+			},
+		}
+		c = Must(&Options[int, int]{
+			Clock:            clock,
+			ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+			Executor:         func(func()) {},
+		})
+		defer c.StopAllGoroutines()
+
+		bl := newTestBulkLoader[int, int](func(context.Context, []int) (map[int]int, error) {
+			return map[int]int{1: 2}, nil
+		})
+		res, err := c.BulkGet(ctx, []int{1}, bl)
+		require.NoError(t, err)
+		require.Equal(t, map[int]int{1: 2}, res)
+		require.Equal(t, uint64(1), bl.loads.Load())
+		got, ok := c.GetIfPresent(1)
+		require.True(t, ok)
+		require.Equal(t, 2, got)
+	})
+}
+
+type hookClock struct {
+	*nonTickingClock
+	onNow func() int64
+}
+
+func (c *hookClock) NowNano() int64 {
+	return c.onNow()
+}
+
+type callbackRecorder struct {
+	stats.NoopRecorder
+	onMiss func()
+}
+
+func (r *callbackRecorder) RecordMisses(int) {
+	if r.onMiss != nil {
+		r.onMiss()
+	}
+}
