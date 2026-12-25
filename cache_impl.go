@@ -1067,16 +1067,41 @@ func (c *cache[K, V]) commitCall(cl *call[K, V]) mutation[K, V] {
 // under the key's bucket lock, where cl is marked committed: an eviction or expiration of the
 // value after that drops cl (group.deleteOnRemoval), so that a Get that starts after the removal
 // does not join cl and get the removed value. Read without the lock, the value could be removed
-// before cl is finished, and cl would stay registered with it. The node is nil if the key has
-// no live value any more.
+// before cl is finished, and cl would stay registered with it. With expiration, the clock is read
+// under the lock too, as in mutate and startRefresh: an entry that expired since the lookup
+// missed or while waiting for the lock is not adopted, and if the clock panics or calls
+// runtime.Goexit, cl is abandoned so waiters and later loads do not block on it. The node is nil
+// if the key has no live value any more.
 func (c *cache[K, V]) readForAdoption(cl *call[K, V], nowNano int64) (value V, expiresAt int64, live node.Node) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		r := recover()
+		var panicErr error
+		if r != nil {
+			panicErr = newPanicError(r)
+		}
+		c.singleflight.abandonCall(cl, panicErr)
+		if r != nil {
+			panic(r)
+		}
+	}()
 	c.hashmap.Compute(cl.key, func(n node.Node) node.Node {
-		if n != nil && !n.HasExpired(nowNano) {
+		if n == nil {
+			return nil
+		}
+		if c.withExpiration {
+			nowNano = max(nowNano, c.clock.NowNano())
+		}
+		if !n.HasExpired(nowNano) {
 			value, expiresAt, live = c.nodeManager.Value(n), c.expiresAtOf(n), n
 			cl.committed.Store(true)
 		}
 		return n
 	})
+	completed = true
 	return value, expiresAt, live
 }
 
@@ -1369,7 +1394,30 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 	errsFromCalls []error,
 ) (map[K]*call[K, V], []error, error) {
 	nowNano := c.clock.NowNano()
-	var toLoadCalls map[K]*call[K, V]
+	var (
+		toLoadCalls map[K]*call[K, V]
+		registered  bool
+	)
+	// readForAdoption reads the clock under the key's bucket lock when expiration is enabled.
+	// If it panics or calls runtime.Goexit for a key, the calls registered for earlier keys are
+	// finished here, as in bulkRefreshKeys: left registered, they would block every later load of
+	// their keys.
+	defer func() {
+		if registered || len(toLoadCalls) == 0 {
+			return
+		}
+		r := recover()
+		var panicErr error
+		if r != nil {
+			panicErr = newPanicError(r)
+		}
+		for _, cl := range toLoadCalls {
+			c.singleflight.abandonCall(cl, panicErr)
+		}
+		if r != nil {
+			panic(r)
+		}
+	}()
 	i := 0
 	for key := range misses {
 		cl, shouldLoad := c.singleflight.startLoad(key, nowNano)
@@ -1392,6 +1440,7 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 		misses[key] = cl
 		i++
 	}
+	registered = true
 
 	var loadErr error
 	if len(toLoadCalls) > 0 {
