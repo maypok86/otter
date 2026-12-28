@@ -15,6 +15,7 @@
 package otter
 
 import (
+	"bufio"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -194,7 +195,15 @@ func writeCacheFile[K comparable, V any](c *Cache[K, V], file *os.File, filePath
 		}
 	}
 	if err == nil {
-		err = SaveCacheTo(c, file)
+		// gob writes each entry with its own call, which would be a system call for each entry, made
+		// under the eviction lock.
+		bw := bufio.NewWriter(file)
+		err = SaveCacheTo(c, bw)
+		if err == nil {
+			if err = bw.Flush(); err != nil {
+				err = fmt.Errorf("otter: write file %s: %w", file.Name(), err)
+			}
+		}
 	}
 	if err == nil {
 		if err = file.Sync(); err != nil {
@@ -230,12 +239,16 @@ func SaveCacheTo[K comparable, V any](c *Cache[K, V], w io.Writer) error {
 	}
 
 	size := uint64(0)
+	// Encoded through one pointer, so that each entry is not copied to the heap. gob writes a
+	// pointer as the value it points to.
+	var e Entry[K, V]
 	for entry := range c.Hottest() {
 		if size >= maximum {
 			break
 		}
 
-		if err := enc.Encode(entry); err != nil {
+		e = entry
+		if err := enc.Encode(&e); err != nil {
 			return fmt.Errorf("otter: encode entry: %w", err)
 		}
 
