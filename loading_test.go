@@ -4796,3 +4796,147 @@ func TestCache_GetJoinsQueuedRefreshOfAbsentKey(t *testing.T) {
 	require.Equal(t, uint64(1), tl.loads.Load())
 	runQueue()
 }
+
+// A load that wins its call slot and re-checks the map must read the clock under the bucket lock,
+// not reuse the timestamp from before the miss: an entry written in between may have already
+// expired by then, and a Refresh that starts after the expiration can join the load before
+// readForAdoption runs. Adopting the expired entry would return it to the Refresh without calling
+// the loader and leave the key absent.
+func TestCache_AdoptionDoesNotTakeExpiredEntry(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("Refresh joining a registered load before adoption", func(t *testing.T) {
+		t.Parallel()
+
+		clock := newNonTickingClock()
+		c := Must(&Options[int, int]{
+			Clock:             clock,
+			ExpiryCalculator:  ExpiryWriting[int, int](time.Minute),
+			RefreshCalculator: RefreshWriting[int, int](time.Hour),
+			// Keep the expired entry in the hash table so readForAdoption sees it.
+			Executor: func(func()) {},
+		})
+		defer c.StopAllGoroutines()
+		c.cache.singleflight.init()
+
+		// A Get misses key 1 at t0.
+		t0 := clock.NowNano()
+		require.Nil(t, c.cache.getNodeQuietly(1, t0))
+
+		// Key 1 is written and then expires before the Get reaches readForAdoption.
+		c.Set(1, 1)
+		clock.Sleep(2 * time.Minute)
+		_, ok := c.GetIfPresent(1)
+		require.False(t, ok)
+
+		// The Get claims the call slot, and a Refresh called after the expiration joins it
+		// because the entry has expired under the current clock.
+		cl, shouldLoad := c.cache.singleflight.startLoad(1, t0)
+		require.True(t, shouldLoad)
+		refreshed := c.Refresh(ctx, 1, newTestLoader[int, int](func(context.Context, int) (int, error) {
+			return 2, nil
+		}))
+
+		// readForAdoption must see that key 1 has expired under the current clock and refuse
+		// to adopt it, so the Get loads the fresh value for itself and the joined Refresh.
+		value, expiresAt, live := c.cache.readForAdoption(cl, t0)
+		if live != nil {
+			c.cache.singleflight.adopt(cl, value, expiresAt, live)
+		} else {
+			err := c.cache.singleflight.doCall(ctx, cl, func(context.Context, int) (int, error) {
+				return 2, nil
+			})
+			require.NoError(t, err)
+		}
+
+		select {
+		case res := <-refreshed:
+			require.NoError(t, res.Err)
+			require.Equal(t, 2, res.Value)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Refresh did not receive the load result")
+		}
+		got, ok := c.GetIfPresent(1)
+		require.True(t, ok)
+		require.Equal(t, 2, got)
+	})
+
+	for _, bulk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bulk=%v", bulk), func(t *testing.T) {
+			t.Parallel()
+
+			forEachSpec(t, cacheSpec{expiry: withExpiry, executor: allExecutors}, func(t *testing.T, cc *cacheContext) {
+				ctx := adoptionContext(cc, []int{1}, bulk, nil)
+				if bulk {
+					bl := newTestBulkLoader[int, int](func(context.Context, []int) (map[int]int, error) {
+						return map[int]int{1: 2}, nil
+					})
+					res, err := cc.cache.BulkGetContext(ctx, []int{1}, bl)
+					require.NoError(t, err)
+					require.Equal(t, map[int]int{1: 2}, res)
+					require.Equal(t, uint64(1), bl.loads.Load())
+				} else {
+					tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+						return 2, nil
+					})
+					v, err := cc.cache.GetContext(ctx, 1, tl)
+					require.NoError(t, err)
+					require.Equal(t, 2, v)
+					require.Equal(t, uint64(1), tl.loads.Load())
+				}
+				cc.requireValue(t, 1, 2)
+			})
+		})
+	}
+}
+
+// Get and BulkGet check the context after the lookup misses, before claiming any calls.
+// A write here does not re-enter the cache from a stats recorder or a clock callback.
+type afterMissContext struct {
+	context.Context
+	afterMiss func()
+}
+
+func (ctx *afterMissContext) Err() error {
+	ctx.afterMiss()
+	return ctx.Context.Err()
+}
+
+func adoptionContext(cc *cacheContext, keys []int, bulk bool, onAdopt func()) context.Context {
+	return &afterMissContext{Context: context.Background(), afterMiss: sync.OnceFunc(func() {
+		for _, k := range keys {
+			cc.cache.Set(k, k)
+		}
+		// Get uses the lookup time. BulkGet takes a fresh timestamp for the batch, so
+		// advance just after that read, regardless of how often construction read the clock.
+		if bulk {
+			cc.clock.afterRead = func() {
+				cc.advance(2 * specExpiry)
+				cc.clock.afterRead = onAdopt
+			}
+		} else {
+			cc.advance(2 * specExpiry)
+			cc.clock.afterRead = onAdopt
+		}
+	})}
+}
+
+func TestCache_AdoptionWithoutExpirationDoesNotReadClock(t *testing.T) {
+	t.Parallel()
+
+	// Refresh enables the clock even though there is no expiration.
+	clock := &countingClock{nonTickingClock: newNonTickingClock()}
+	c := Must(&Options[int, int]{Clock: clock, RefreshCalculator: RefreshWriting[int, int](time.Hour)})
+	c.Set(1, 2)
+	c.cache.singleflight.init()
+	cl, owned := c.cache.singleflight.startLoad(1, 0)
+	require.True(t, owned)
+	before := clock.calls.Load()
+	value, expiresAt, n := c.cache.readForAdoption(cl, 0)
+	require.Equal(t, before, clock.calls.Load())
+	require.NotNil(t, n)
+	require.Equal(t, 2, value)
+	c.cache.singleflight.adopt(cl, value, expiresAt, n)
+}

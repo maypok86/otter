@@ -1914,3 +1914,127 @@ func TestCache_GoexitInStatsRecorderStillUpdatesThePolicies(t *testing.T) {
 		})
 	}
 }
+
+// readForAdoption reads the clock under the key's bucket lock after the load call has been
+// registered. If the clock panics or calls runtime.Goexit there, the call (and any earlier calls
+// registered by BulkGet) must be abandoned so that waiters and later loads do not block forever.
+func TestCache_ClockFailureDuringAdoption(t *testing.T) {
+	t.Parallel()
+
+	for _, goexit := range []bool{false, true} {
+		for _, bulk := range []bool{false, true} {
+			t.Run(fmt.Sprintf("goexit=%v/bulk=%v", goexit, bulk), func(t *testing.T) {
+				t.Parallel()
+
+				// Queue maintenance: a waiter's miss must not try to expire the entry
+				// under the bucket lock held by the paused clock.
+				forEachSpec(t, cacheSpec{expiry: withExpiry}, func(t *testing.T, cc *cacheContext) {
+					checkAdoptionFailure(t, cc, bulk, goexit)
+				})
+			})
+		}
+	}
+}
+
+// waitContext selects on Done only after the waiter has joined the registered calls.
+type adoptionWaiter struct {
+	context.Context
+	joined func()
+}
+
+func (w *adoptionWaiter) Done() <-chan struct{} {
+	w.joined()
+	return w.Context.Done()
+}
+
+func checkAdoptionFailure(t *testing.T, cc *cacheContext, bulk, goexit bool) {
+	t.Helper()
+
+	keys := []int{1}
+	if bulk {
+		keys = append(keys, 2)
+	}
+	load := LoaderFunc[int, int](func(context.Context, int) (int, error) { return 10, nil })
+	get := func(ctx context.Context) error {
+		if bulk {
+			_, err := cc.cache.BulkGetContext(ctx, keys, BulkLoaderFunc[int, int](
+				func(context.Context, []int) (map[int]int, error) {
+					return map[int]int{1: 10, 2: 10}, nil
+				}))
+			return err
+		}
+		_, err := cc.cache.GetContext(ctx, 1, load)
+		return err
+	}
+
+	inAdopt := make(chan struct{})
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	var failed atomic.Bool
+	ctx := adoptionContext(cc, keys, bulk, func() {
+		// Fail on the last key, whatever the iteration order, so BulkGet has
+		// an earlier call to abandon as well.
+		if failed.Load() {
+			return
+		}
+		for _, k := range keys {
+			if !cc.cache.hasCall(k) {
+				return
+			}
+		}
+		failed.Store(true)
+		close(inAdopt)
+		<-release
+		if goexit {
+			runtime.Goexit()
+		}
+		panic("clock boom")
+	})
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		_ = get(ctx)
+	}()
+	select {
+	case <-inAdopt:
+	case <-done:
+		t.Fatal("load finished without reading the clock during adoption")
+	case <-time.After(5 * time.Second):
+		t.Fatal("load did not reach adoption")
+	}
+
+	joined := make(chan struct{})
+	waiter := &adoptionWaiter{Context: context.Background(), joined: sync.OnceFunc(func() { close(joined) })}
+	waiterErr := make(chan error, 1)
+	go func() { waiterErr <- get(waiter) }()
+	select {
+	case <-joined:
+	case err := <-waiterErr:
+		t.Fatalf("waiter did not join the load: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter did not reach waitContext")
+	}
+	resume()
+
+	var panicked any
+	var err error
+	completes(t, "owner and waiter", func() {
+		panicked = <-done
+		err = <-waiterErr
+	})
+	if goexit {
+		require.Nil(t, panicked)
+		require.ErrorIs(t, err, errLoadAbandoned)
+	} else {
+		require.Equal(t, "clock boom", panicked)
+		require.ErrorContains(t, err, "clock boom")
+	}
+	for _, k := range keys {
+		require.False(t, cc.cache.hasCall(k), "key %d call left registered", k)
+		var v int
+		completes(t, "subsequent Get", func() { v, err = cc.cache.Get(k, load) })
+		require.NoError(t, err)
+		require.Equal(t, 10, v)
+	}
+}

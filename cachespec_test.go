@@ -493,6 +493,7 @@ type testCache interface {
 
 	// nodeID identifies the node of key, or is nil if the table has none.
 	nodeID(key int) any
+	hasCall(key int) bool
 	validate(t *testing.T)
 }
 
@@ -795,6 +796,10 @@ func (s *specCache[V]) WeightedSize() uint64 {
 
 func (s *specCache[V]) CleanUp() {
 	s.c.CleanUp()
+}
+
+func (s *specCache[V]) hasCall(key int) bool {
+	return s.c.cache.singleflight.getCall(key) != nil
 }
 
 func (s *specCache[V]) nodeID(key int) any {
