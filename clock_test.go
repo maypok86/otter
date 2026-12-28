@@ -25,6 +25,8 @@ import (
 
 type nonTickingClock struct {
 	now atomic.Int64
+	// afterRead can advance time between a lookup and the next clock read.
+	afterRead func()
 }
 
 func newNonTickingClock() *nonTickingClock {
@@ -32,7 +34,11 @@ func newNonTickingClock() *nonTickingClock {
 }
 
 func (c *nonTickingClock) NowNano() int64 {
-	return c.now.Load()
+	now := c.now.Load()
+	if c.afterRead != nil {
+		c.afterRead()
+	}
+	return now
 }
 
 func (c *nonTickingClock) Tick(duration time.Duration) <-chan time.Time {

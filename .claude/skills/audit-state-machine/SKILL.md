@@ -97,7 +97,7 @@ registry is a second dimension: `finish` and `adopt` remove it before they close
 write can remove it while it is still loading. A call leaves the registry in two ways:
 
 - by identity: `deleteCall` removes it only if it is still the registered call (from `finish`,
-  `adopt`, `submitRefresh`);
+  `adopt`, `doBulkCall`, `abandonCall`);
 - by key: `group.delete` and `group.invalidate` remove whatever call is registered, without
   comparing, on every write and invalidation that cancels a load (`mutation.go`, `cache_impl.go`);
   `deleteOnRemoval` removes it on an eviction or expiration of the key; `startCall` replaces a
@@ -113,7 +113,8 @@ Flags that qualify the result: `refused`, `isNotFound`, `ownerCtxDone`, `isFake`
 1. Is every registered call finished exactly once, on every path: success, error, not found,
    panic, `Goexit`, an executor that panics, never runs the task or runs it after
    `submitRefresh` abandoned it? A call never finished blocks its waiters forever; one finished
-   twice panics on `close`.
+   twice panics on `close`. If the clock panics or exits under the bucket lock in
+   `readForAdoption`, check both that call and the earlier calls owned by `bulkLoadOrJoin`.
 2. Are the result fields written before `done` is closed on every path, and never after?
 3. Can a removal by key drop a registration that the write or removal it follows did not
    supersede: a load registered after the write cancelled the earlier one, or a call of a bulk

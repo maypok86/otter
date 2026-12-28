@@ -4807,7 +4807,7 @@ func TestCache_AdoptionDoesNotTakeExpiredEntry(t *testing.T) {
 
 	ctx := context.Background()
 
-	t.Run("Refresh joining Get", func(t *testing.T) {
+	t.Run("Refresh joining a registered load before adoption", func(t *testing.T) {
 		t.Parallel()
 
 		clock := newNonTickingClock()
@@ -4851,106 +4851,92 @@ func TestCache_AdoptionDoesNotTakeExpiredEntry(t *testing.T) {
 			require.NoError(t, err)
 		}
 
-		res := <-refreshed
-		require.NoError(t, res.Err)
-		require.Equal(t, 2, res.Value)
-		got, ok := c.GetIfPresent(1)
-		require.True(t, ok)
-		require.Equal(t, 2, got)
-	})
-
-	t.Run("Get end to end", func(t *testing.T) {
-		t.Parallel()
-
-		clock := newNonTickingClock()
-		var c *Cache[int, int]
-		var hooked atomic.Bool
-		recorder := &callbackRecorder{
-			onMiss: func() {
-				if hooked.CompareAndSwap(false, true) {
-					// Between getNode missing at t0 and loadOrJoin running, key 1 is written
-					// and expires.
-					c.Set(1, 1)
-					clock.Sleep(2 * time.Minute)
-				}
-			},
+		select {
+		case res := <-refreshed:
+			require.NoError(t, res.Err)
+			require.Equal(t, 2, res.Value)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Refresh did not receive the load result")
 		}
-		c = Must(&Options[int, int]{
-			Clock:            clock,
-			ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
-			StatsRecorder:    recorder,
-			Executor:         func(func()) {},
-		})
-		defer c.StopAllGoroutines()
-
-		tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
-			return 2, nil
-		})
-		v, err := c.Get(ctx, 1, tl)
-		require.NoError(t, err)
-		require.Equal(t, 2, v)
-		require.Equal(t, uint64(1), tl.loads.Load())
 		got, ok := c.GetIfPresent(1)
 		require.True(t, ok)
 		require.Equal(t, 2, got)
 	})
 
-	t.Run("BulkGet end to end", func(t *testing.T) {
-		t.Parallel()
+	for _, bulk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bulk=%v", bulk), func(t *testing.T) {
+			t.Parallel()
 
-		base := newNonTickingClock()
-		var c *Cache[int, int]
-		var calls atomic.Int64
-		clock := &hookClock{
-			nonTickingClock: base,
-			onNow: func() int64 {
-				// Call 1 is BulkGet's lookup time; call 2 is bulkLoadOrJoin's nowNano.
-				// Write key 1 at t0 and advance past its deadline before startLoad runs.
-				if calls.Add(1) == 2 {
-					t0 := base.NowNano()
-					c.Set(1, 1)
-					base.Sleep(2 * time.Minute)
-					return t0
+			forEachSpec(t, cacheSpec{expiry: withExpiry, executor: allExecutors}, func(t *testing.T, cc *cacheContext) {
+				ctx := adoptionContext(cc, []int{1}, bulk, nil)
+				if bulk {
+					bl := newTestBulkLoader[int, int](func(context.Context, []int) (map[int]int, error) {
+						return map[int]int{1: 2}, nil
+					})
+					res, err := cc.cache.BulkGetContext(ctx, []int{1}, bl)
+					require.NoError(t, err)
+					require.Equal(t, map[int]int{1: 2}, res)
+					require.Equal(t, uint64(1), bl.loads.Load())
+				} else {
+					tl := newTestLoader[int, int](func(context.Context, int) (int, error) {
+						return 2, nil
+					})
+					v, err := cc.cache.GetContext(ctx, 1, tl)
+					require.NoError(t, err)
+					require.Equal(t, 2, v)
+					require.Equal(t, uint64(1), tl.loads.Load())
 				}
-				return base.NowNano()
-			},
-		}
-		c = Must(&Options[int, int]{
-			Clock:            clock,
-			ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
-			Executor:         func(func()) {},
+				cc.requireValue(t, 1, 2)
+			})
 		})
-		defer c.StopAllGoroutines()
-
-		bl := newTestBulkLoader[int, int](func(context.Context, []int) (map[int]int, error) {
-			return map[int]int{1: 2}, nil
-		})
-		res, err := c.BulkGet(ctx, []int{1}, bl)
-		require.NoError(t, err)
-		require.Equal(t, map[int]int{1: 2}, res)
-		require.Equal(t, uint64(1), bl.loads.Load())
-		got, ok := c.GetIfPresent(1)
-		require.True(t, ok)
-		require.Equal(t, 2, got)
-	})
-}
-
-type hookClock struct {
-	*nonTickingClock
-	onNow func() int64
-}
-
-func (c *hookClock) NowNano() int64 {
-	return c.onNow()
-}
-
-type callbackRecorder struct {
-	stats.NoopRecorder
-	onMiss func()
-}
-
-func (r *callbackRecorder) RecordMisses(int) {
-	if r.onMiss != nil {
-		r.onMiss()
 	}
+}
+
+// Get and BulkGet check the context after the lookup misses, before claiming any calls.
+// A write here does not re-enter the cache from a stats recorder or a clock callback.
+type afterMissContext struct {
+	context.Context
+	afterMiss func()
+}
+
+func (ctx *afterMissContext) Err() error {
+	ctx.afterMiss()
+	return ctx.Context.Err()
+}
+
+func adoptionContext(cc *cacheContext, keys []int, bulk bool, onAdopt func()) context.Context {
+	return &afterMissContext{Context: context.Background(), afterMiss: sync.OnceFunc(func() {
+		for _, k := range keys {
+			cc.cache.Set(k, k)
+		}
+		// Get uses the lookup time. BulkGet takes a fresh timestamp for the batch, so
+		// advance just after that read, regardless of how often construction read the clock.
+		if bulk {
+			cc.clock.afterRead = func() {
+				cc.advance(2 * specExpiry)
+				cc.clock.afterRead = onAdopt
+			}
+		} else {
+			cc.advance(2 * specExpiry)
+			cc.clock.afterRead = onAdopt
+		}
+	})}
+}
+
+func TestCache_AdoptionWithoutExpirationDoesNotReadClock(t *testing.T) {
+	t.Parallel()
+
+	// Refresh enables the clock even though there is no expiration.
+	clock := &countingClock{nonTickingClock: newNonTickingClock()}
+	c := Must(&Options[int, int]{Clock: clock, RefreshCalculator: RefreshWriting[int, int](time.Hour)})
+	c.Set(1, 2)
+	c.cache.singleflight.init()
+	cl, owned := c.cache.singleflight.startLoad(1, 0)
+	require.True(t, owned)
+	before := clock.calls.Load()
+	value, expiresAt, n := c.cache.readForAdoption(cl, 0)
+	require.Equal(t, before, clock.calls.Load())
+	require.NotNil(t, n)
+	require.Equal(t, 2, value)
+	c.cache.singleflight.adopt(cl, value, expiresAt, n)
 }

@@ -206,15 +206,16 @@ that load again join it. `finish` submits it at once, with the first joined refr
 a goroutine of its own, where a panic or `runtime.Goexit` of the executor becomes its error; the
 refreshes that joined the load report its result (`joinedResult`). As any joined refresh, they
 report once `finish` wakes the waiters, before it publishes the write; an owned refresh reports
-after. Refreshes run with `context.WithoutCancel`, so their failures are always shared. Nothing
-that can panic runs between registering a call and the defer in `doCall`/`doBulkCall` that
-finishes it, or the call would stay registered and every later load of its key would wait for
-it: a refresh is detached from cancellation inside them (`WithoutCancel` panics on a nil
-context), and loaders are passed in closures, not as method values (the method value of a nil
-loader panics where it is taken).
-Refreshes are the exception, since they are registered before the task is handed over: if the
-executor, or the clock read under a later key's bucket lock in `bulkRefreshKeys`, panics or
-calls `runtime.Goexit`, the registered calls are finished with `group.abandon`.
+after. Refreshes run with `context.WithoutCancel`, so their failures are always shared.
+
+Every registered call must reach `doCall`/`doBulkCall`, be adopted or be abandoned. Loaders
+are passed in closures, not as method values (the method value of a nil loader panics where
+it is taken), and refreshes detach from cancellation inside the call (`WithoutCancel` panics
+on a nil context). With expiration, `readForAdoption` reads the clock under the bucket lock
+before adopting a value. If the clock panics or calls `runtime.Goexit`, `group.abandonCall`
+finishes that load and `bulkLoadOrJoin` abandons the earlier loads it owns. For refreshes,
+`group.abandon` handles failure of the executor or of the clock under a later key's bucket
+lock in `bulkRefreshKeys`.
 `doCall`/`doBulkCall` run the loader with its panics and `runtime.Goexit` caught and end in
 `group.finish`, which commits the result through the cache's `commitCall` (a key mutation from a load or refresh), then deletes
 the call, wakes its waiters and publishes. `commitCall` writes only if `group.authoritative`

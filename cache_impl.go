@@ -1079,11 +1079,7 @@ func (c *cache[K, V]) readForAdoption(cl *call[K, V], nowNano int64) (value V, e
 			return
 		}
 		r := recover()
-		var panicErr error
-		if r != nil {
-			panicErr = newPanicError(r)
-		}
-		c.singleflight.abandonCall(cl, panicErr)
+		c.singleflight.abandonCall(cl, abandonmentError(r))
 		if r != nil {
 			panic(r)
 		}
@@ -1407,10 +1403,7 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 			return
 		}
 		r := recover()
-		var panicErr error
-		if r != nil {
-			panicErr = newPanicError(r)
-		}
+		panicErr := abandonmentError(r)
 		for _, cl := range toLoadCalls {
 			c.singleflight.abandonCall(cl, panicErr)
 		}

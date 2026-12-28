@@ -518,16 +518,21 @@ func (g *group[K, V]) submitRefresh(owned []*call[K, V], task func()) {
 	returned = true
 }
 
+// Capture one stack for all calls abandoned by the same panic. A nil result denotes Goexit.
+func abandonmentError(r any) error {
+	if r == nil {
+		return nil
+	}
+	return newPanicError(r)
+}
+
 // abandon finishes the calls in owned, which the caller registered and will not run, with the
-// panic r as their error, or errRefreshExited/errLoaderExited if r is nil (runtime.Goexit). A
+// panic r as their error, or errRefreshExited/errLoadAbandoned if r is nil (runtime.Goexit). A
 // refresh of a live value is refused, as a failed one is (see commitCall): a Get that joined it
 // after missing the key takes the value the key keeps. No task runs these calls, so commitCall
 // never does either, and waiters read refused only after done is closed.
 func (g *group[K, V]) abandon(owned []*call[K, V], r any) {
-	var panicErr error
-	if r != nil {
-		panicErr = newPanicError(r)
-	}
+	panicErr := abandonmentError(r)
 	for _, cl := range owned {
 		g.abandonCall(cl, panicErr)
 	}
@@ -539,7 +544,7 @@ func (g *group[K, V]) abandonCall(cl *call[K, V], panicErr error) {
 		if cl.isRefresh {
 			err = errRefreshExited
 		} else {
-			err = errLoaderExited
+			err = errLoadAbandoned
 		}
 	}
 	cl.err = err
