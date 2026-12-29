@@ -806,6 +806,26 @@ func TestWindowClimber_GuardRail(t *testing.T) {
 		require.Equal(t, settleLeft, dc.anchor.settleLeft)
 	})
 
+	t.Run("guardRail_recoveryMidReturn_continuesHome", func(t *testing.T) {
+		t.Parallel()
+
+		c := seededShortfall()
+		dc := &c.density
+		dc.auditClock.waitSamples = auditWaitInitial
+		dc.anchor.window = 7000
+		for range vetoStreak {
+			steadySample(c, 1500, 0.66)
+		}
+		require.True(t, dc.anchor.returning)
+
+		// The first stride recovers much of the loss but cannot reach the anchor.
+		stride := steadySample(c, 1500+int64(ctMaxStep), 0.72)
+		require.True(t, dc.anchor.held)
+		require.True(t, dc.anchor.returning)
+		require.InDelta(t, 0.70, dc.anchor.retestClaim, 1.0e-6)
+		require.Equal(t, int64(ctMaxStep), stride)
+	})
+
 	t.Run("guardRail_returnLanding_isJudgedByTheRetest", func(t *testing.T) {
 		t.Parallel()
 

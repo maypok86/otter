@@ -340,13 +340,16 @@ func (dc *densityClimber) isShielded() bool {
 // separately.
 func (dc *densityClimber) isWorkloadShift(r *climberReading) bool {
 	return math.Abs(r.hitRateChange) >= climberRestartThreshold &&
-		!dc.isShielded() && !dc.isParkTest() && !dc.isReturnTest()
+		!dc.isShielded() && !dc.isParkTest() && !dc.isReturnTest(r)
 }
 
 // isReturnTest reports whether a retreat or anchor retest is suppressing workload-change
 // detection.
-func (dc *densityClimber) isReturnTest() bool {
-	return dc.retreatLeft > 0 || (dc.anchor.retestClaim >= 0 && !dc.anchor.returning)
+func (dc *densityClimber) isReturnTest(r *climberReading) bool {
+	// A return can take several strides. Its own recovery must not cancel the
+	// return before the anchor gets a chance to earn its claimed rate again.
+	recovering := r.hitRateChange > 0 && dc.rates.smoothed < dc.anchor.retestClaim
+	return dc.retreatLeft > 0 || (dc.anchor.retestClaim >= 0 && (!dc.anchor.returning || recovering))
 }
 
 // isParkTest reports whether an audit is testing a parked position.
