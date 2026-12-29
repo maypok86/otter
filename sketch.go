@@ -39,7 +39,7 @@ const (
 type sketch[K comparable] struct {
 	table         []uint64
 	sampleSize    uint64
-	blockMask     uint64
+	blockShift    int
 	size          uint64
 	hasher        xruntime.Hasher[K]
 	isInitialized atomic.Bool
@@ -70,7 +70,9 @@ func (s *sketch[K]) ensureCapacity(maximumSize uint64) {
 
 	s.table = make([]uint64, xmath.RoundUpPowerOf264(maximum))
 	s.sampleSize = sample
-	s.blockMask = (uint64(len(s.table)) >> 3) - 1
+	// The low bits also drive rehash. Sharing them within a block makes keys
+	// collide in several rows at once, especially in large sketches.
+	s.blockShift = bits.LeadingZeros64((uint64(len(s.table)) >> 3) - 1)
 	s.size = 0
 	s.hasher = xruntime.NewHasher[K]()
 }
@@ -86,7 +88,7 @@ func (s *sketch[K]) frequency(k K) uint64 {
 
 	blockHash := s.hash(k)
 	h := rehash(blockHash)
-	block := (blockHash & s.blockMask) << 3
+	block := (blockHash >> s.blockShift) << 3
 	// As in increment, each byte selects a word and a counter in one pair.
 	t := (*[8]uint64)(s.table[block:])
 	return min(
@@ -108,7 +110,7 @@ func (s *sketch[K]) increment(k K) {
 
 	blockHash := s.hash(k)
 	counterHash := rehash(blockHash)
-	block := (blockHash & s.blockMask) << 3
+	block := (blockHash >> s.blockShift) << 3
 
 	// Loop unrolling improves throughput by 10m ops/s
 	h0 := counterHash

@@ -132,7 +132,7 @@ next to the type that uses them in `climber.go`; policy constants: `percentMain`
     (`admitHashdosThreshold`). Check the comparison direction, ties, and what happens to the
     rejected node (removed from the table, notified, accounted).
 12. **Sketch.** Table sizing for a maximum near 0 and near the integer limits (minimum 256, the
-    table and sample caps), `blockMask`, saturation at 15, halving on reset, and `size` after a
+    table and sample caps), `blockShift`, saturation at 15, halving on reset, and `size` after a
     reset and after a lower maximum cuts the sample.
 13. **Zero and huge weights.** Zero-weight entries (kept, never evicted for size?) and entries
     heavier than `maximum` (rejected), through add, update and reweigh.

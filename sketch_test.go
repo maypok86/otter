@@ -53,7 +53,7 @@ func TestSketch_Basic(t *testing.T) {
 				// the table is kept, but the sample follows the smaller maximum
 				require.Equal(t, 10*(size/2), s.sampleSize)
 				require.Equal(t, s.sampleSize-1, s.size)
-				require.Equal(t, (size>>3)-1, s.blockMask)
+				require.Equal(t, bits.LeadingZeros64((size>>3)-1), s.blockShift)
 			},
 		},
 		{
@@ -72,7 +72,7 @@ func TestSketch_Basic(t *testing.T) {
 				s.ensureCapacity(size * 2)
 				require.Len(t, s.table, 2*int(size))
 				require.Equal(t, 10*2*size, s.sampleSize)
-				require.Equal(t, ((2*size)>>3)-1, s.blockMask)
+				require.Equal(t, bits.LeadingZeros64(((2*size)>>3)-1), s.blockShift)
 			},
 		},
 		{
@@ -238,7 +238,9 @@ func TestSketch_FrequencyMatchesCounters(t *testing.T) {
 	}
 	for key := range 4096 {
 		hash := s.hash(key)
-		block := (hash & s.blockMask) << 3
+		// Scale the hash to the number of blocks independently of the stored shift.
+		index, _ := bits.Mul64(hash, uint64(len(s.table)/8))
+		block := index * 8
 		h := rehash(hash)
 		want := uint64(15)
 		for row := range uint64(4) {
