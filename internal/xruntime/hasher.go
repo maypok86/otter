@@ -22,6 +22,12 @@ import (
 	"unsafe"
 )
 
+// IsReflexive reports whether a key can be found again by equality after insertion.
+// A NaN breaks this property even inside a struct, array or complex number.
+func IsReflexive[K comparable](key K) bool {
+	return key == key //nolint:gocritic // Test reflexivity for arbitrary comparable types.
+}
+
 // Hasher hashes keys of type T with a random seed.
 //
 // Integer keys, including named integer types, skip maphash.Comparable and

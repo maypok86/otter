@@ -58,6 +58,7 @@ func (lf LoaderFunc[K, V]) Reload(ctx context.Context, key K, oldValue V) (V, er
 }
 
 // BulkLoader computes or retrieves values, based on the keys, for use in populating a [Cache].
+// The cache ignores extra keys that do not compare equal to themselves, such as NaN.
 type BulkLoader[K comparable, V any] interface {
 	// BulkLoad computes or retrieves the values corresponding to keys.
 	// This method is called by Cache.BulkGet.

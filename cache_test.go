@@ -484,6 +484,78 @@ func TestCache_InvalidateAllExpired(t *testing.T) {
 	})
 }
 
+func TestCache_NonReflexiveKey(t *testing.T) {
+	t.Parallel()
+
+	rec := stats.NewCounter()
+	c := Must(&Options[float64, int]{
+		MaximumSize:       2,
+		RefreshCalculator: RefreshCreating[float64, int](time.Hour),
+		StatsRecorder:     rec,
+	})
+	key := math.NaN()
+	c.Set(1, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Bound retries even if a regression lets the invalid key reach the loader.
+	load := LoaderFunc[float64, int](func(context.Context, float64) (int, error) {
+		cancel()
+		return 1, nil
+	})
+	bulk := BulkLoaderFunc[float64, int](func(context.Context, []float64) (map[float64]int, error) {
+		cancel()
+		return map[float64]int{2: 20}, nil
+	})
+	keys := []float64{1, 2, key}
+	require.PanicsWithValue(t, invalidKey, func() { c.Set(key, 1) })
+	require.PanicsWithValue(t, invalidKey, func() { c.SetIfAbsent(key, 1) })
+	require.PanicsWithValue(t, invalidKey, func() { c.Compute(key, nil) })
+	require.PanicsWithValue(t, invalidKey, func() { c.ComputeIfAbsent(key, nil) })
+	require.PanicsWithValue(t, invalidKey, func() { _, _ = c.Get(ctx, key, load) })
+	require.PanicsWithValue(t, invalidKey, func() { _, _ = c.BulkGet(ctx, keys, bulk) })
+	require.PanicsWithValue(t, invalidKey, func() { c.Refresh(ctx, key, load) })
+	require.PanicsWithValue(t, invalidKey, func() { c.BulkRefresh(ctx, keys, bulk) })
+	require.NoError(t, ctx.Err())
+	require.Zero(t, rec.Snapshot().Hits)
+	require.Equal(t, 1, c.EstimatedSize())
+	require.Zero(t, c.cache.singleflight.calls.Size())
+
+	_, ok := c.GetIfPresent(key)
+	require.False(t, ok)
+	c.InvalidateAll()
+	c.CleanUp()
+	require.Zero(t, c.EstimatedSize())
+}
+
+func TestCache_BulkLoaderIgnoresNonReflexiveExtras(t *testing.T) {
+	t.Parallel()
+
+	c := Must(&Options[float64, int]{MaximumSize: 10})
+	loader := BulkLoaderFunc[float64, int](func(context.Context, []float64) (map[float64]int, error) {
+		return map[float64]int{1: 10, 2: 20, math.NaN(): 30}, nil
+	})
+	got, err := c.BulkGet(context.Background(), []float64{1}, loader)
+	require.NoError(t, err)
+	require.Equal(t, map[float64]int{1: 10}, got)
+	v, ok := c.GetIfPresent(2)
+	require.True(t, ok)
+	require.Equal(t, 20, v)
+	require.Equal(t, 2, c.EstimatedSize())
+}
+
+func TestCache_CompositeKeyWithNaN(t *testing.T) {
+	t.Parallel()
+
+	type key struct{ Parts [2]complex128 }
+	c := Must(&Options[key, int]{MaximumSize: 1})
+	bad := key{Parts: [2]complex128{1, complex(0, math.NaN())}}
+	require.PanicsWithValue(t, invalidKey, func() { c.Set(bad, 1) })
+	c.Set(key{}, 2)
+	v, ok := c.GetIfPresent(key{})
+	require.True(t, ok)
+	require.Equal(t, 2, v)
+}
+
 // An update of every entry replaces each value once, and concurrent reads find every new value.
 func TestCache_Set(t *testing.T) {
 	t.Parallel()

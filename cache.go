@@ -54,6 +54,10 @@ func (co ComputeOp) String() string {
 }
 
 // Cache is an in-memory cache implementation that supports full concurrency of retrievals and multiple ways to bound the cache.
+//
+// Keys must compare equal to themselves. Set, SetIfAbsent, Compute, ComputeIfAbsent,
+// Get and BulkGet panic for a key containing a NaN, as do Refresh and BulkRefresh when
+// refresh is enabled. Lookups that cannot insert a key treat such keys as absent.
 type Cache[K comparable, V any] struct {
 	cache *cache[K, V]
 }
