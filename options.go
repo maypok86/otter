@@ -28,6 +28,16 @@ var defaultExecutor = func(fn func()) {
 	go fn()
 }
 
+// EvictionPolicy selects how a bounded cache makes room for new entries.
+type EvictionPolicy uint8
+
+const (
+	// WTinyLFU selects the default adaptive window and segmented LRU policy.
+	WTinyLFU EvictionPolicy = iota
+	// Hotter ranks a FIFO candidate against sampled residents using reuse intervals and frequency.
+	Hotter
+)
+
 // Options should be passed to [New]/[Must] to construct a [Cache] having a combination of the following features:
 //
 //   - automatic loading of entries into the cache
@@ -61,6 +71,8 @@ var defaultExecutor = func(fn func()) {
 // calling it should not be necessary with a high-throughput cache. Only caches built with
 // MaximumSize, MaximumWeight, ExpiryCalculator perform periodic maintenance.
 type Options[K comparable, V any] struct {
+	// EvictionPolicy defaults to WTinyLFU. It has no effect without a size or weight bound.
+	EvictionPolicy EvictionPolicy
 	// MaximumSize specifies the maximum number of entries the cache may contain.
 	//
 	// This option cannot be used in conjunction with MaximumWeight.
@@ -259,6 +271,9 @@ func (o *Options[K, V]) getLogger() Logger {
 }
 
 func (o *Options[K, V]) validate() error {
+	if o.EvictionPolicy > Hotter {
+		return errors.New("otter: unknown eviction policy")
+	}
 	if o.MaximumSize > 0 && o.MaximumWeight > 0 {
 		return errors.New("otter: both maximumSize and maximumWeight are set")
 	}

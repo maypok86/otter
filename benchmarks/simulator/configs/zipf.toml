@@ -3,6 +3,7 @@ name = "Zipf"
 capacities = [ 500, 1000, 2000, 5000, 10_000, 20_000, 40_000, 80_000 ]
 caches = [
     "otter",
+    "otter-hotter",
     "theine",
     "ristretto",
     "sturdyc",

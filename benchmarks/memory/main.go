@@ -64,15 +64,16 @@ func main() {
 	}
 
 	constructor, ok := map[string]func(int) func(string) bool{
-		"otter":      newOtter,
-		"theine":     newTheine,
-		"ristretto":  newRistretto,
-		"ccache":     newCcache,
-		"phuslu":     newPhuslu,
-		"freelru":    newFreeLRU,
-		"ttlcache":   newTTLCache,
-		"golang-lru": newHashicorp,
-		"sturdyc":    newSturdyc,
+		"otter":        func(n int) func(string) bool { return newOtter(n, otter.WTinyLFU) },
+		"otter-hotter": func(n int) func(string) bool { return newOtter(n, otter.Hotter) },
+		"theine":       newTheine,
+		"ristretto":    newRistretto,
+		"ccache":       newCcache,
+		"phuslu":       newPhuslu,
+		"freelru":      newFreeLRU,
+		"ttlcache":     newTTLCache,
+		"golang-lru":   newHashicorp,
+		"sturdyc":      newSturdyc,
 	}[name]
 	if !ok {
 		log.Fatalf("not found cache %s\n", name)
@@ -107,9 +108,10 @@ func main() {
 	)
 }
 
-func newOtter(capacity int) func(string) bool {
+func newOtter(capacity int, policy otter.EvictionPolicy) func(string) bool {
 	cache := otter.Must[string, string](&otter.Options[string, string]{
 		MaximumSize:      capacity,
+		EvictionPolicy:   policy,
 		ExpiryCalculator: otter.ExpiryWriting[string, string](time.Hour),
 	})
 	for _, key := range keys {
@@ -118,6 +120,7 @@ func newOtter(capacity int) func(string) bool {
 			cache.GetIfPresent(key)
 		}
 	}
+	cache.CleanUp()
 	return func(key string) bool {
 		_, ok := cache.GetIfPresent(key)
 		return ok

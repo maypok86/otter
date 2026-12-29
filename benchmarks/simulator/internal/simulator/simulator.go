@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/maypok86/otter/v2"
 	"github.com/maypok86/otter/v2/benchmarks/simulator/internal/config"
 	"github.com/maypok86/otter/v2/benchmarks/simulator/internal/policy"
 	"github.com/maypok86/otter/v2/benchmarks/simulator/internal/policy/product"
@@ -20,6 +21,7 @@ import (
 func getPolicies() map[string]product.Policy[uint64, uint64] {
 	policies := []product.Policy[uint64, uint64]{
 		&product.Otter[uint64, uint64]{},
+		&product.Otter[uint64, uint64]{EvictionPolicy: otter.Hotter},
 		&product.Theine[uint64, uint64]{},
 		&product.Ristretto[uint64, uint64]{},
 		&product.Sturdyc{},

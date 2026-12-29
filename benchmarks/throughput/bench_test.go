@@ -12,6 +12,7 @@ import (
 
 	"github.com/pingcap/go-ycsb/pkg/generator"
 
+	"github.com/maypok86/otter/v2"
 	"github.com/maypok86/otter/v2/benchmarks/client"
 )
 
@@ -28,6 +29,7 @@ const minGoroutines = 8
 func newClients(ttl time.Duration) []client.Client[string, string] {
 	return []client.Client[string, string]{
 		&client.Otter[string, string]{TTL: ttl},
+		&client.Otter[string, string]{TTL: ttl, EvictionPolicy: otter.Hotter},
 		&client.Theine[string, string]{TTL: ttl},
 		&client.Ristretto[string, string]{TTL: ttl},
 		&client.Phuslu[string, string]{TTL: ttl},

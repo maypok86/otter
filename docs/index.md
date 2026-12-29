@@ -18,9 +18,9 @@ Otter is designed to provide an excellent developer experience while maintaining
 
 Performance-wise, Otter provides:
 
-- **High hit rate**: [Top-tier hit rates](https://maypok86.github.io/otter/performance/hit-ratio/) across all workload types via adaptive W-TinyLFU
-- **Blazing fast**: [Excellent throughput](https://maypok86.github.io/otter/performance/throughput/) under high contention on most workload types
-- **Low memory overhead**: Among the [lowest memory overheads](https://maypok86.github.io/otter/performance/memory-consumption/) across all cache capacities
+- **Eviction policies** — compare [hit rates](performance/hit-ratio.md) for adaptive W-TinyLFU and [Hotter](performance/design.md#hotter)
+- **Blazing fast**: [Excellent throughput](performance/throughput.md) under high contention on most workload types
+- **Low memory overhead**: Among the [lowest memory overheads](performance/memory-consumption.md) across all cache capacities
 - **Self-tuning**: Automatic data structures configuration based on contention/parallelism and workload patterns
 
 Otter also provides a highly configurable caching API, enabling any combination of these optional features:

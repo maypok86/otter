@@ -64,8 +64,14 @@ func (r *results) median(w workload, procs int, cache string) benchmath.Summary 
 }
 
 func main() {
+	if len(os.Args) < 2 || len(os.Args) > 3 {
+		log.Fatal("usage: throughput <results file> [output directory]")
+	}
 	path := os.Args[1]
 	dir := filepath.Dir(path)
+	if len(os.Args) == 3 {
+		dir = os.Args[2]
+	}
 
 	if err := run(path, dir); err != nil {
 		log.Fatal(err)

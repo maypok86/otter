@@ -3,6 +3,7 @@ name = "Scarab"
 capacities = [ 1000, 5000, 10000, 25000, 50000, 75000, 100000, 125000 ]
 caches = [
     "otter",
+    "otter-hotter",
     "theine",
     "ristretto",
     "sturdyc",

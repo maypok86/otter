@@ -110,9 +110,36 @@ func validateCache[K comparable, V any](t testing.TB, c *Cache[K, V]) {
 				report("%s: the tail is not the last linked node", name)
 			}
 		}
-		walk("window", p.window, func(n node.Node) bool { return n.InWindow() }, &window)
-		walk("probation", p.probation, func(n node.Node) bool { return n.InMainProbation() }, nil)
-		walk("protected", p.protected, func(n node.Node) bool { return n.InMainProtected() }, &protected)
+		if h := p.hotter; h != nil {
+			if h.active < 0 || h.active > len(h.slots) {
+				report("invalid active prefix: %d of %d", h.active, len(h.slots))
+			}
+			for i, e := range h.slots {
+				if _, ok := queued[e.ptr]; ok {
+					report("duplicate Hotter slot %d", i)
+				}
+				queued[e.ptr] = "hotter"
+				n, ok := inMap[e.ptr]
+				if !ok {
+					report("Hotter slot %d absent from map", i)
+					continue
+				}
+				if h.slot(n) != &h.slots[i] {
+					report("broken Hotter back-link at %d", i)
+				}
+				if n.PolicyWeight() != n.Weight() || (i < h.active) != (n.Weight() != 0) {
+					report("wrong weight or region at Hotter slot %d", i)
+				}
+				if e.frequency == 0 || e.frequency > 15 {
+					report("invalid frequency at Hotter slot %d", i)
+				}
+				weighted += uint64(n.PolicyWeight())
+			}
+		} else {
+			walk("window", p.window, func(n node.Node) bool { return n.InWindow() }, &window)
+			walk("probation", p.probation, func(n node.Node) bool { return n.InMainProbation() }, nil)
+			walk("protected", p.protected, func(n node.Node) bool { return n.InMainProtected() }, &protected)
+		}
 
 		for ptr, n := range inMap {
 			if _, ok := queued[ptr]; !ok {
@@ -316,6 +343,19 @@ func testInvariantsAfterConcurrentLoad[V any](t *testing.T, toValue func(n int) 
 		}},
 	}
 
+	// Use the same concurrent workloads for both eviction policies.
+	for _, cfg := range configs {
+		if cfg.name == "expiry" {
+			continue
+		}
+		extra := cfg
+		extra.name = "hotter_" + cfg.name
+		extra.opts = func(o *Options[int, V]) {
+			cfg.opts(o)
+			o.EvictionPolicy = Hotter
+		}
+		configs = append(configs, extra)
+	}
 	for _, cfg := range configs {
 		t.Run(cfg.name, func(t *testing.T) {
 			t.Parallel()
