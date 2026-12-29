@@ -48,7 +48,8 @@ var errLoaderExited = errors.New("coalesce: the bulk loader exited the goroutine
 // the error of the bulk loader for every key of a failed batch. If the bulk loader panics, every
 // call waiting for the batch panics with the same value; if no call waits any more, the panic is
 // logged with [Options.Logger]. The keys that the bulk loader returns without being asked for are
-// dropped.
+// dropped. Keys must compare equal to themselves. A call with a non-reflexive key (such as
+// a floating-point NaN) returns an error before queueing any keys.
 type Loader[K comparable, V any] struct {
 	bulkLoader   otter.BulkLoader[K, V]
 	maxBatchSize int
@@ -179,10 +180,20 @@ func (l *Loader[K, V]) BulkReload(ctx context.Context, keys []K, oldValues []V) 
 	return l.bulkLoad(ctx, &l.reloads, keys, oldValues)
 }
 
+var errInvalidKey = errors.New("coalesce: key must compare equal to itself")
+
+// A NaN, even inside a struct or array, makes a key impossible to find again in waiting.
+func validKey[K comparable](key K) bool {
+	return key == key //nolint:gocritic // Test reflexivity for arbitrary comparable types.
+}
+
 // load queues key in q, or joins the request already queued for it, and waits for the result.
 func (l *Loader[K, V]) load(ctx context.Context, q *queue[K, V], key K, oldValue V) (V, error) {
 	if err := ctx.Err(); err != nil {
 		return zeroValue[V](), err
+	}
+	if !validKey(key) {
+		return zeroValue[V](), errInvalidKey
 	}
 
 	l.mu.Lock()
@@ -214,6 +225,13 @@ func (l *Loader[K, V]) bulkLoad(ctx context.Context, q *queue[K, V], keys []K, o
 	// Checked before the lock: indexing past oldValues under it would leave it locked.
 	if oldValues != nil && len(oldValues) != len(keys) {
 		return nil, errors.New("coalesce: oldValues and keys differ in length")
+	}
+
+	// Validate the whole batch before queueing any keys.
+	for _, key := range keys {
+		if !validKey(key) {
+			return nil, errInvalidKey
+		}
 	}
 
 	requests := make([]*request[K, V], len(keys))

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -232,6 +233,24 @@ func TestLoader_Batches(t *testing.T) {
 			require.Equal(t, tt.busy, tl.maxRunning)
 		})
 	}
+}
+
+func TestLoader_NonReflexiveKey(t *testing.T) {
+	t.Parallel()
+
+	bulk := otter.BulkLoaderFunc[float64, int](func(_ context.Context, keys []float64) (map[float64]int, error) {
+		return map[float64]int{keys[0]: 42}, nil
+	})
+	l := Must[float64, int](bulk, nil)
+	ctx := context.Background()
+	_, err := l.Load(ctx, math.NaN())
+	require.ErrorIs(t, err, errInvalidKey)
+	_, err = l.BulkReload(ctx, []float64{1, math.NaN()}, []int{10, 20})
+	require.ErrorIs(t, err, errInvalidKey)
+	require.True(t, l.idle())
+	v, err := l.Load(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, 42, v)
 }
 
 func TestLoader_DuplicateKeys(t *testing.T) {
