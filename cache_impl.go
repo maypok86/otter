@@ -545,7 +545,17 @@ func (c *cache[K, V]) setRefreshableAt(key K, deadline func(nowNano int64) int64
 	})
 }
 
+const invalidKey = "otter: key must compare equal to itself"
+
+// Neither the cache nor singleflight can remove a key that does not equal itself.
+func checkKey[K comparable](key K) {
+	if !xruntime.IsReflexive(key) {
+		panic(invalidKey)
+	}
+}
+
 func (c *cache[K, V]) set(key K, value V, onlyIfAbsent bool) (V, bool) {
+	checkKey(key)
 	m := c.mutate(key, fromCaller, func(prev previous[K, V]) (mutationOp, V) {
 		if onlyIfAbsent && prev.live {
 			if c.withReadExpiry {
@@ -679,6 +689,7 @@ func (c *cache[K, V]) doCompute(
 	remappingFunc func(oldValue V, found bool) (newValue V, op ComputeOp),
 	recordStats bool,
 ) (V, bool) {
+	checkKey(key)
 	var (
 		result     V
 		op         ComputeOp
@@ -927,6 +938,7 @@ func (c *cache[K, V]) Get(ctx context.Context, key K, loader Loader[K, V]) (V, e
 		return value, nil
 	}
 
+	checkKey(key)
 	for {
 		// A Get whose context has ended does not start a load: the load would fail for its
 		// context, and a waiter with a live context that joined it would retry, so callers that
@@ -1323,6 +1335,10 @@ func joinedResult[K comparable, V any](cl *call[K, V]) RefreshResult[K, V] {
 // for an RPC may wait for a similar call that requests a long timeout, or a call by an
 // unprivileged user may return a resource accessible only to a privileged user making a similar call.
 func (c *cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoader[K, V]) (map[K]V, error) {
+	// Reject the whole request before recording hits or scheduling refreshes.
+	for _, key := range keys {
+		checkKey(key)
+	}
 	c.singleflight.init()
 
 	nowNano := c.clock.NowNano()
@@ -1575,6 +1591,7 @@ func (c *cache[K, V]) Refresh(ctx context.Context, key K, loader Loader[K, V]) <
 		return nil
 	}
 
+	checkKey(key)
 	c.singleflight.init()
 
 	return c.refreshKey(ctx, key, loader, true)
@@ -1609,6 +1626,7 @@ func (c *cache[K, V]) BulkRefresh(ctx context.Context, keys []K, bulkLoader Bulk
 	uniq := make(map[K]struct{}, len(keys))
 	toRefresh := make([]K, 0, len(keys))
 	for _, k := range keys {
+		checkKey(k)
 		if _, ok := uniq[k]; !ok {
 			uniq[k] = struct{}{}
 			toRefresh = append(toRefresh, k)

@@ -405,7 +405,7 @@ func (g *group[K, V]) doBulkCall(
 	}
 
 	for k, v := range res {
-		if _, ok := callsInBulk[k]; ok {
+		if _, ok := callsInBulk[k]; ok || !xruntime.IsReflexive(k) {
 			continue
 		}
 		callsInBulk[k] = &call[K, V]{

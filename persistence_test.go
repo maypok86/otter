@@ -16,8 +16,10 @@ package otter
 
 import (
 	"bytes"
+	"encoding/gob"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -353,6 +355,18 @@ func TestLoadCacheFrom_WarmUpReachesTheSketch(t *testing.T) {
 		coldest += ci.evictionPolicy.sketch.frequency(order[len(order)-1-i])
 	}
 	require.Greater(t, hottest, coldest)
+}
+
+func TestLoadCacheFrom_NonReflexiveKey(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	require.NoError(t, enc.Encode(uint64(10)))
+	require.NoError(t, enc.Encode(Entry[float64, int]{Key: math.NaN(), Value: 1}))
+	c := Must(&Options[float64, int]{MaximumSize: 10})
+	require.ErrorContains(t, LoadCacheFrom(c, &buf), "key must compare equal to itself")
+	require.Zero(t, c.EstimatedSize())
 }
 
 // A snapshot that cannot be decoded fails the load, whether it ends before the maximum or in the

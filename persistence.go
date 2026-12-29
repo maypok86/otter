@@ -23,6 +23,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+
+	"github.com/maypok86/otter/v2/internal/xruntime"
 )
 
 // LoadCacheFromFile loads cache data from the given filePath.
@@ -40,6 +42,7 @@ func LoadCacheFromFile[K comparable, V any](c *Cache[K, V], filePath string) err
 }
 
 // LoadCacheFrom loads cache data from the given [io.Reader].
+// It returns an error if a decoded key does not compare equal to itself.
 //
 // See SaveCacheToFile for saving cache data to file.
 //
@@ -71,6 +74,9 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 			return fmt.Errorf("otter: decode entry: %w", err)
 		}
 
+		if !xruntime.IsReflexive(entry.Key) {
+			return errors.New(invalidKey)
+		}
 		nowNano := c.cache.clock.NowNano()
 		if c.cache.withExpiration && entry.ExpiresAtNano <= nowNano {
 			continue

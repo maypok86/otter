@@ -182,17 +182,12 @@ func (l *Loader[K, V]) BulkReload(ctx context.Context, keys []K, oldValues []V) 
 
 var errInvalidKey = errors.New("coalesce: key must compare equal to itself")
 
-// A NaN, even inside a struct or array, makes a key impossible to find again in waiting.
-func validKey[K comparable](key K) bool {
-	return key == key //nolint:gocritic // Test reflexivity for arbitrary comparable types.
-}
-
 // load queues key in q, or joins the request already queued for it, and waits for the result.
 func (l *Loader[K, V]) load(ctx context.Context, q *queue[K, V], key K, oldValue V) (V, error) {
 	if err := ctx.Err(); err != nil {
 		return zeroValue[V](), err
 	}
-	if !validKey(key) {
+	if !xruntime.IsReflexive(key) {
 		return zeroValue[V](), errInvalidKey
 	}
 
@@ -229,7 +224,7 @@ func (l *Loader[K, V]) bulkLoad(ctx context.Context, q *queue[K, V], keys []K, o
 
 	// Validate the whole batch before queueing any keys.
 	for _, key := range keys {
-		if !validKey(key) {
+		if !xruntime.IsReflexive(key) {
 			return nil, errInvalidKey
 		}
 	}
