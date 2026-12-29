@@ -364,9 +364,25 @@ func TestPolicy_UpdateAboveTheMaximum(t *testing.T) {
 	}
 }
 
-// Entries of zero weight are never victims: they free nothing. A probation queue that holds only
-// such entries, which decreaseWindow can move there or a writer can reweigh in place, leaves the
-// candidates without a victim, and the candidates are evicted instead.
+func TestPolicy_DecreaseWindowSkipsZeroWeight(t *testing.T) {
+	t.Parallel()
+
+	nm := node.NewManager[int, int](node.Config{WithWeight: true})
+	p := newTestPolicy(nm, 1000, removeAll)
+	zero := nm.Create(1, 1, 0, 0, 0)
+	next := nm.Create(2, 2, 0, 0, 2)
+	p.add(zero)
+	p.add(next)
+	p.climber.adjustment = -2
+	p.decreaseWindow()
+	require.Equal(t, uint64(8), p.windowMaximum)
+	require.True(t, zero.InWindow())
+	require.True(t, next.InMainProbation())
+	requireAccounted(t, p, zero, next)
+}
+
+// A writer can reweigh every probation entry to zero. None can free space,
+// so the candidates are evicted instead.
 func TestPolicy_EvictsCandidatesWithoutVictims(t *testing.T) {
 	t.Parallel()
 

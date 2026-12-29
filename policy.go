@@ -664,13 +664,16 @@ func (p *policy[K]) decreaseWindow() {
 	p.mainProtectedMaximum += uint64(quota)
 	p.windowMaximum -= uint64(quota)
 
-	for i := 0; i < queueTransferThreshold; i++ {
-		candidate := p.window.Head()
-		if candidate == nil {
-			break
-		}
-
+	// A zero-weight entry frees no window capacity. Moving it to probation would
+	// let a later update promote it without facing admission.
+	candidate := p.window.Head()
+	for remaining := queueTransferThreshold; candidate != nil && remaining > 0 && quota > 0; {
+		next := candidate.Next()
 		weight := int64(candidate.PolicyWeight())
+		if weight == 0 {
+			candidate = next
+			continue
+		}
 		if quota < weight {
 			break
 		}
@@ -680,6 +683,8 @@ func (p *policy[K]) decreaseWindow() {
 		p.window.Delete(candidate)
 		p.probation.PushBack(candidate)
 		candidate.MakeMainProbation()
+		candidate = next
+		remaining--
 	}
 
 	p.mainProtectedMaximum -= uint64(quota)
