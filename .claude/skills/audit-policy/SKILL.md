@@ -35,12 +35,12 @@ it departs from: use the checkout `/sim-parity` makes (`.local/parity/caffeine`)
   `starvationEnding`, `undoProbe`, `returnToBase`, `keepConfirmedPosition`, `retestReturn`,
   `steer`), and the helpers `climberSample`, `climberReading`, `climberStep`, `probeWalk`,
   `probeLadder`, `auditClock`, `climberAnchor`, `climberRates`
-- `policy.go`: `access`, `accessAs`, `reload`, `accessWritten`, `add`, `update`, `updateNode`,
+- `policy.go`: `access`, `accessAs`, `accessWritten`, `add`, `update`, `updateNode`,
   `makeDead`, `reweigh`, `contains`, `adjustAccounted`, `evictNodes`, `evictFromWindow`,
   `evictFromMain`, `admit`, `reorderProbation`, `climb`, `climberMaximum`,
   `demoteFromMainProtected`, `increaseWindow`, `decreaseWindow`, `setMaximumSize`
 - `sketch.go`: `ensureCapacity`, `increment`, `frequency`, `reset`, `sampleSize`
-- `mutation.go`: `afterWrite` (which write is a hit, a reload or quiet); `task.go`: `access`
+- `mutation.go`: `afterWritePolicies` (which write is a hit, a reload or quiet); `task.go`: `access`
 - `cache_impl.go`: `runTask` (task replay, including out-of-order tasks), `onAccess`,
   `maintenance`, `evictNode`, `SetMaximum`
 - `internal/deque/linked.go`: the queues the policy links nodes into
@@ -124,8 +124,8 @@ next to the type that uses them in `climber.go`; policy constants: `percentMain`
    `returning ⇒ held`, `waitSamples > 64 ⇒ audit.rung == 64`. `climberInvariantViolations`
    asserts these; a new invariant joins it.
 10. **Signals.** Hits are counted when the read buffer is drained (`access`), misses when an
-    insert is replayed (`add`) and when a write over an expired entry is replayed (`reload`, or
-    `update` with `accessReload`). Region attribution is taken before `reorderProbation` can
+    insert is replayed (`add`) and when a write over an expired entry is replayed
+    (`update` with `accessReload`). Region attribution is taken before `reorderProbation` can
     promote the entry. Zero-weight entries earn no climber hits; a refresh completion is quiet.
     Is any event counted twice or never, in a way that biases the climber systematically?
 11. **Admission.** `admit` compares sketch frequencies and admits a warm candidate at random
@@ -135,7 +135,7 @@ next to the type that uses them in `climber.go`; policy constants: `percentMain`
     table and sample caps), `blockMask`, saturation at 15, halving on reset, and `size` after a
     reset and after a lower maximum cuts the sample.
 13. **Zero and huge weights.** Zero-weight entries (kept, never evicted for size?) and entries
-    heavier than `maximum` (rejected), through add, update, reweigh and reload.
+    heavier than `maximum` (rejected), through add, update and reweigh.
 
 ## Not bugs (adjudicated upstream; read `.claude/docs/hill-climber.md` in Caffeine first)
 

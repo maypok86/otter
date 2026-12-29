@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"iter"
 	"math"
+	"unsafe"
 
 	"github.com/maypok86/otter/v2/internal/deque"
 	"github.com/maypok86/otter/v2/internal/generated/node"
@@ -26,8 +27,6 @@ import (
 )
 
 const (
-	isExp = false
-
 	// The initial percent of the maximum weighted capacity dedicated to the main space.
 	percentMain = 0.99
 	// percentMainProtected is the percent of the maximum weighted capacity dedicated to the main's protected space.
@@ -53,11 +52,11 @@ const (
 	accessQuiet
 )
 
-type policy[K comparable, V any] struct {
+type policy[K comparable] struct {
 	sketch                    *sketch[K]
-	window                    *deque.Linked[K, V]
-	probation                 *deque.Linked[K, V]
-	protected                 *deque.Linked[K, V]
+	window                    *deque.Linked
+	probation                 *deque.Linked
+	protected                 *deque.Linked
 	maximum                   uint64
 	weightedSize              uint64
 	windowMaximum             uint64
@@ -70,25 +69,31 @@ type policy[K comparable, V any] struct {
 	// evict asks the cache to remove a node chosen for eviction, and reports whether the node
 	// leaves the policy. The cache keeps a node whose weight a writer has set to zero in place
 	// since the policy accounted it: a zero-weight entry is never evicted for size.
-	evict func(n node.Node[K, V]) bool
+	evict func(n node.Node) bool
+	// keyOffset is the offset of the key in a node: the policy reads keys for the sketch
+	// without depending on the value type.
+	keyOffset uintptr
 }
 
 // newPolicy returns a policy that evicts through evict. A positive expectedSize sizes the
 // frequency sketch up front.
-func newPolicy[K comparable, V any](
+func newPolicy[K comparable](
+	kind *node.Kind,
 	isWeighted bool,
 	expectedSize uint64,
-	evict func(n node.Node[K, V]) bool,
-) *policy[K, V] {
-	p := &policy[K, V]{
+	keyOffset uintptr,
+	evict func(n node.Node) bool,
+) *policy[K] {
+	p := &policy[K]{
 		sketch:     newSketch[K](),
-		window:     deque.NewLinked[K, V](isExp),
-		probation:  deque.NewLinked[K, V](isExp),
-		protected:  deque.NewLinked[K, V](isExp),
+		window:     deque.NewLinked(kind),
+		probation:  deque.NewLinked(kind),
+		protected:  deque.NewLinked(kind),
 		climber:    newWindowClimber(),
 		isWeighted: isWeighted,
 		rand:       xruntime.Fastrand,
 		evict:      evict,
+		keyOffset:  keyOffset,
 	}
 	if expectedSize > 0 {
 		p.sketch.ensureCapacity(expectedSize)
@@ -96,14 +101,18 @@ func newPolicy[K comparable, V any](
 	return p
 }
 
+func (p *policy[K]) keyOf(n node.Node) K {
+	return *(*K)(unsafe.Add(node.PointerOf(n), p.keyOffset))
+}
+
 // access updates the eviction policy based on node accesses.
-func (p *policy[K, V]) access(n node.Node[K, V]) {
+func (p *policy[K]) access(n node.Node) {
 	p.accessAs(n, accessHit)
 }
 
 // accessAs observes an access of the given kind: a quiet one only reorders n, and only a hit
 // counts in the climber's sample.
-func (p *policy[K, V]) accessAs(n node.Node[K, V], kind accessKind) {
+func (p *policy[K]) accessAs(n node.Node, kind accessKind) {
 	if kind == accessQuiet {
 		p.reorderNode(n)
 		return
@@ -112,7 +121,7 @@ func (p *policy[K, V]) accessAs(n node.Node[K, V], kind accessKind) {
 		// a stale access to an entry that has already left the cache
 		return
 	}
-	p.sketch.increment(n.Key())
+	p.sketch.increment(p.keyOf(n))
 	// the region that earned the hit, before the access promotes a probation entry
 	inWindow := n.InWindow()
 	inProbation := !inWindow && n.InMainProbation()
@@ -126,7 +135,7 @@ func (p *policy[K, V]) accessAs(n node.Node[K, V], kind accessKind) {
 
 // reorderNode moves n as an access does, without counting one in the sketch or the climber's
 // sample.
-func (p *policy[K, V]) reorderNode(n node.Node[K, V]) {
+func (p *policy[K]) reorderNode(n node.Node) {
 	switch {
 	case n.InWindow():
 		reorder(p.window, n)
@@ -137,20 +146,11 @@ func (p *policy[K, V]) reorderNode(n node.Node[K, V]) {
 	}
 }
 
-// reload observes a write over an expired entry that kept its node, once reweigh has brought the
-// weight accounted for it in line.
-func (p *policy[K, V]) reload(n node.Node[K, V]) {
-	p.climber.recordMiss()
-	p.accessWritten(n, accessReload)
-}
-
 // accessWritten observes a write to n, whose weight is accounted and within the maximum: an
 // entry heavier than the window stays at its front, any other entry is accessed.
-func (p *policy[K, V]) accessWritten(n node.Node[K, V], kind accessKind) {
+func (p *policy[K]) accessWritten(n node.Node, kind accessKind) {
 	if n.InWindow() && uint64(n.PolicyWeight()) > p.windowMaximum {
-		if p.window.Contains(n) {
-			p.window.MoveToFront(n)
-		}
+		p.window.MoveToFront(n)
 		return
 	}
 	p.accessAs(n, kind)
@@ -160,7 +160,7 @@ func (p *policy[K, V]) accessWritten(n node.Node[K, V], kind accessKind) {
 //
 // A node's weight is accounted in the weighted sizes if and only if the node is linked into
 // one of the queues, so that removing it subtracts exactly what was added.
-func (p *policy[K, V]) add(n node.Node[K, V]) {
+func (p *policy[K]) add(n node.Node) {
 	// the current weight, which a writer may have changed in place since the insertion
 	nodeWeight := uint64(n.Weight())
 	// An out-of-order write: the node was replaced or removed before its insertion was
@@ -182,7 +182,7 @@ func (p *policy[K, V]) add(n node.Node[K, V]) {
 		p.sketch.ensureCapacity(capacity)
 	}
 
-	p.sketch.increment(n.Key())
+	p.sketch.increment(p.keyOf(n))
 	p.climber.recordMiss()
 
 	if !isAlive {
@@ -201,7 +201,7 @@ func (p *policy[K, V]) add(n node.Node[K, V]) {
 	}
 }
 
-func (p *policy[K, V]) update(n, old node.Node[K, V], kind accessKind) {
+func (p *policy[K]) update(n, old node.Node, kind accessKind) {
 	if !n.IsAlive() {
 		if kind == accessReload {
 			p.climber.recordMiss()
@@ -238,7 +238,7 @@ func (p *policy[K, V]) update(n, old node.Node[K, V], kind accessKind) {
 }
 
 // updateNode puts n in the place of old, which must be linked, and stops accounting old.
-func (p *policy[K, V]) updateNode(n, old node.Node[K, V]) {
+func (p *policy[K]) updateNode(n, old node.Node) {
 	oldWeight := uint64(old.PolicyWeight())
 	n.SetQueueType(old.GetQueueType())
 
@@ -258,7 +258,7 @@ func (p *policy[K, V]) updateNode(n, old node.Node[K, V]) {
 // reweigh brings the weight accounted for n in line with the weight a writer set in place.
 // Replaying it any number of times, in any order relative to n's other tasks, converges to
 // n's current weight.
-func (p *policy[K, V]) reweigh(n node.Node[K, V]) {
+func (p *policy[K]) reweigh(n node.Node) {
 	// Not linked: its insertion has not been replayed yet (add takes the current weight), or it
 	// has already left the policy. There is nothing to adjust.
 	if !p.contains(n) {
@@ -282,7 +282,7 @@ func (p *policy[K, V]) reweigh(n node.Node[K, V]) {
 }
 
 // contains reports whether n is present in the queue its type points to.
-func (p *policy[K, V]) contains(n node.Node[K, V]) bool {
+func (p *policy[K]) contains(n node.Node) bool {
 	switch {
 	case n.InWindow():
 		return p.window.Contains(n)
@@ -296,7 +296,7 @@ func (p *policy[K, V]) contains(n node.Node[K, V]) bool {
 // evictNode evicts n for size: the cache removes it, unless it keeps it (see evict), and n is
 // then unlinked. A kept node stays linked, and its reweigh task brings its accounted weight to
 // zero.
-func (p *policy[K, V]) evictNode(n node.Node[K, V]) {
+func (p *policy[K]) evictNode(n node.Node) {
 	if p.evict(n) {
 		p.makeDead(n)
 	}
@@ -304,7 +304,7 @@ func (p *policy[K, V]) evictNode(n node.Node[K, V]) {
 
 // makeDead removes n from its queue and from the weighted sizes if it is linked (its add or
 // update may not have been replayed yet, in which case it was never accounted) and marks it dead.
-func (p *policy[K, V]) makeDead(n node.Node[K, V]) {
+func (p *policy[K]) makeDead(n node.Node) {
 	if n.IsDead() {
 		return
 	}
@@ -325,7 +325,7 @@ func (p *policy[K, V]) makeDead(n node.Node[K, V]) {
 // adjustAccounted replaces oldWeight with newWeight in the weighted size of the policy and
 // of the queue n's type points to. It is the only place that changes these sizes when a node
 // is linked, unlinked or reweighed; moves between queues adjust them where they happen.
-func (p *policy[K, V]) adjustAccounted(n node.Node[K, V], oldWeight, newWeight uint64) {
+func (p *policy[K]) adjustAccounted(n node.Node, oldWeight, newWeight uint64) {
 	p.weightedSize = p.weightedSize - oldWeight + newWeight
 	switch {
 	case n.InWindow():
@@ -335,7 +335,7 @@ func (p *policy[K, V]) adjustAccounted(n node.Node[K, V], oldWeight, newWeight u
 	}
 }
 
-func (p *policy[K, V]) setMaximumSize(maximum uint64) {
+func (p *policy[K]) setMaximumSize(maximum uint64) {
 	if maximum == p.maximum {
 		return
 	}
@@ -359,7 +359,7 @@ func (p *policy[K, V]) setMaximumSize(maximum uint64) {
 }
 
 // Promote the node from probation to protected on access.
-func (p *policy[K, V]) reorderProbation(n node.Node[K, V]) {
+func (p *policy[K]) reorderProbation(n node.Node) {
 	nodeWeight := uint64(n.PolicyWeight())
 
 	if p.probation.NotContains(n) {
@@ -378,13 +378,13 @@ func (p *policy[K, V]) reorderProbation(n node.Node[K, V]) {
 	n.MakeMainProtected()
 }
 
-func (p *policy[K, V]) evictNodes() {
+func (p *policy[K]) evictNodes() {
 	candidate := p.evictFromWindow()
 	p.evictFromMain(candidate)
 }
 
-func (p *policy[K, V]) evictFromWindow() node.Node[K, V] {
-	var first node.Node[K, V]
+func (p *policy[K]) evictFromWindow() node.Node {
+	var first node.Node
 	n := p.window.Head()
 	for p.windowWeightedSize > p.windowMaximum {
 		// The pending operations will adjust the size to reflect the correct weight
@@ -409,7 +409,7 @@ func (p *policy[K, V]) evictFromWindow() node.Node[K, V] {
 	return first
 }
 
-func (p *policy[K, V]) evictFromMain(candidate node.Node[K, V]) {
+func (p *policy[K]) evictFromMain(candidate node.Node) {
 	victimQueue := node.InMainProbationQueue
 	candidateQueue := node.InMainProbationQueue
 	victim := p.probation.Head()
@@ -489,7 +489,7 @@ func (p *policy[K, V]) evictFromMain(candidate node.Node[K, V]) {
 		}
 
 		// Evict the entry with the lowest frequency
-		if p.admit(candidate.Key(), victim.Key()) {
+		if p.admit(p.keyOf(candidate), p.keyOf(victim)) {
 			evict := victim
 			victim = victim.Next()
 			p.evictNode(evict)
@@ -505,10 +505,10 @@ func (p *policy[K, V]) evictFromMain(candidate node.Node[K, V]) {
 // hottest returns the nodes from the most to the least likely to be retained: the protected queue
 // from its most recently used end, then the probation and window queues merged by descending
 // frequency.
-func (p *policy[K, V]) hottest() iter.Seq[node.Node[K, V]] {
+func (p *policy[K]) hottest() iter.Seq[node.Node] {
 	return xiter.Concat(
 		p.protected.Backward(),
-		xiter.MergeFunc(p.probation.Backward(), p.window.Backward(), func(a, b node.Node[K, V]) int {
+		xiter.MergeFunc(p.probation.Backward(), p.window.Backward(), func(a, b node.Node) int {
 			return -p.compareFrequency(a, b)
 		}),
 	)
@@ -517,7 +517,7 @@ func (p *policy[K, V]) hottest() iter.Seq[node.Node[K, V]] {
 // coldest returns the nodes from the least to the most likely to be retained: the window and
 // probation queues merged by ascending frequency, then the protected queue from its least
 // recently used end.
-func (p *policy[K, V]) coldest() iter.Seq[node.Node[K, V]] {
+func (p *policy[K]) coldest() iter.Seq[node.Node] {
 	return xiter.Concat(
 		xiter.MergeFunc(p.window.All(), p.probation.All(), p.compareFrequency),
 		p.protected.All(),
@@ -526,11 +526,11 @@ func (p *policy[K, V]) coldest() iter.Seq[node.Node[K, V]] {
 
 // compareFrequency orders nodes by ascending frequency. MergeFunc yields the lesser head first,
 // and the first sequence on equal frequencies.
-func (p *policy[K, V]) compareFrequency(a, b node.Node[K, V]) int {
-	return cmp.Compare(p.sketch.frequency(a.Key()), p.sketch.frequency(b.Key()))
+func (p *policy[K]) compareFrequency(a, b node.Node) int {
+	return cmp.Compare(p.sketch.frequency(p.keyOf(a)), p.sketch.frequency(p.keyOf(b)))
 }
 
-func (p *policy[K, V]) admit(candidateKey, victimKey K) bool {
+func (p *policy[K]) admit(candidateKey, victimKey K) bool {
 	victimFreq := p.sketch.frequency(victimKey)
 	candidateFreq := p.sketch.frequency(candidateKey)
 	if candidateFreq > victimFreq {
@@ -545,7 +545,7 @@ func (p *policy[K, V]) admit(candidateKey, victimKey K) bool {
 	return false
 }
 
-func (p *policy[K, V]) climb() {
+func (p *policy[K]) climb() {
 	maximum := climberMaximum(p.maximum)
 	sampleSize := int64(min(p.sketch.sampleSize, math.MaxInt64))
 	switch {
@@ -581,7 +581,7 @@ func climberMaximum(maximum uint64) int64 {
 	return int64(min(maximum, maxClimberMaximum))
 }
 
-func (p *policy[K, V]) demoteFromMainProtected() {
+func (p *policy[K]) demoteFromMainProtected() {
 	mainProtectedMaximum := p.mainProtectedMaximum
 	mainProtectedWeightedSize := p.mainProtectedWeightedSize
 	if mainProtectedWeightedSize <= mainProtectedMaximum {
@@ -605,7 +605,7 @@ func (p *policy[K, V]) demoteFromMainProtected() {
 	p.mainProtectedWeightedSize = mainProtectedWeightedSize
 }
 
-func (p *policy[K, V]) increaseWindow() {
+func (p *policy[K]) increaseWindow() {
 	if p.mainProtectedMaximum == 0 {
 		return
 	}
@@ -651,7 +651,7 @@ func (p *policy[K, V]) increaseWindow() {
 	p.climber.carryOver(quota)
 }
 
-func (p *policy[K, V]) decreaseWindow() {
+func (p *policy[K]) decreaseWindow() {
 	if p.windowMaximum <= 1 {
 		return
 	}
@@ -687,7 +687,7 @@ func (p *policy[K, V]) decreaseWindow() {
 	p.climber.carryOver(-quota)
 }
 
-func reorder[K comparable, V any](d *deque.Linked[K, V], n node.Node[K, V]) {
+func reorder(d *deque.Linked, n node.Node) {
 	if d.Contains(n) {
 		d.MoveToBack(n)
 	}

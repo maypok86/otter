@@ -15,6 +15,7 @@
 package otter
 
 import (
+	"bufio"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -22,6 +23,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+
+	"github.com/maypok86/otter/v2/internal/xruntime"
 )
 
 // LoadCacheFromFile loads cache data from the given filePath.
@@ -39,6 +42,7 @@ func LoadCacheFromFile[K comparable, V any](c *Cache[K, V], filePath string) err
 }
 
 // LoadCacheFrom loads cache data from the given [io.Reader].
+// It returns an error if a decoded key does not compare equal to itself.
 //
 // See SaveCacheToFile for saving cache data to file.
 //
@@ -70,6 +74,9 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 			return fmt.Errorf("otter: decode entry: %w", err)
 		}
 
+		if !xruntime.IsReflexive(entry.Key) {
+			return errors.New(invalidKey)
+		}
 		nowNano := c.cache.clock.NowNano()
 		if c.cache.withExpiration && entry.ExpiresAtNano <= nowNano {
 			continue
@@ -120,6 +127,9 @@ func warmUp[K comparable, V any](c *Cache[K, V], keys []warmKey[K]) {
 		return
 	}
 	nowNano := ci.clock.NowNano()
+	// Deferred before the unlock, so that it runs after it: writers that ran during the warm-up
+	// could not take the lock, and left a drain required.
+	defer ci.rescheduleCleanUpIfIncomplete()
 	ci.evictionMutex.Lock()
 	defer ci.evictionMutex.Unlock()
 	ci.maintenance(nil)
@@ -191,7 +201,15 @@ func writeCacheFile[K comparable, V any](c *Cache[K, V], file *os.File, filePath
 		}
 	}
 	if err == nil {
-		err = SaveCacheTo(c, file)
+		// gob writes each entry with its own call, which would be a system call for each entry, made
+		// under the eviction lock.
+		bw := bufio.NewWriter(file)
+		err = SaveCacheTo(c, bw)
+		if err == nil {
+			if err = bw.Flush(); err != nil {
+				err = fmt.Errorf("otter: write file %s: %w", file.Name(), err)
+			}
+		}
 	}
 	if err == nil {
 		if err = file.Sync(); err != nil {
@@ -227,12 +245,16 @@ func SaveCacheTo[K comparable, V any](c *Cache[K, V], w io.Writer) error {
 	}
 
 	size := uint64(0)
+	// Encoded through one pointer, so that each entry is not copied to the heap. gob writes a
+	// pointer as the value it points to.
+	var e Entry[K, V]
 	for entry := range c.Hottest() {
 		if size >= maximum {
 			break
 		}
 
-		if err := enc.Encode(entry); err != nil {
+		e = entry
+		if err := enc.Encode(&e); err != nil {
 			return fmt.Errorf("otter: encode entry: %w", err)
 		}
 

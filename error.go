@@ -1,11 +1,5 @@
 package otter
 
-import (
-	"bytes"
-	"fmt"
-	"runtime/debug"
-)
-
 const (
 	// ErrNotFound should be returned from a Loader.Load/Loader.Reload to indicate that an entry is
 	// missing at the underlying data source. This helps the cache to determine
@@ -19,40 +13,14 @@ const (
 // errLoaderExited is the error of a load whose loader called runtime.Goexit.
 const errLoaderExited strError = "otter: the loader exited the goroutine (runtime.Goexit) without returning"
 
+// errLoadAbandoned is reported to waiters when the clock exits before the loader runs.
+const errLoadAbandoned strError = "otter: the load was abandoned: the clock exited the goroutine (runtime.Goexit) before loading"
+
+// errRefreshExited is the error of a refresh that was abandoned: the goroutine that requested it
+// exited (runtime.Goexit) in the executor or the clock before the refresh was handed over.
+const errRefreshExited strError = "otter: the refresh was abandoned: the goroutine that requested it exited (runtime.Goexit) before handing it to the executor"
+
 // strError allows declaring errors as constants.
 type strError string
 
 func (err strError) Error() string { return string(err) }
-
-// A panicError is an arbitrary value recovered from a panic
-// with the stack trace during the execution of given function.
-type panicError struct {
-	value any
-	stack []byte
-}
-
-// Error implements error interface.
-func (p *panicError) Error() string {
-	return fmt.Sprintf("%v\n\n%s", p.value, p.stack)
-}
-
-func (p *panicError) Unwrap() error {
-	err, ok := p.value.(error)
-	if !ok {
-		return nil
-	}
-
-	return err
-}
-
-func newPanicError(v any) error {
-	stack := debug.Stack()
-
-	// The first line of the stack trace is of the form "goroutine N [status]:"
-	// but by the time the panic reaches cache the goroutine may no longer exist
-	// and its status will have changed. Trim out the misleading line.
-	if line := bytes.IndexByte(stack, '\n'); line >= 0 {
-		stack = stack[line+1:]
-	}
-	return &panicError{value: v, stack: stack}
-}

@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/maypok86/otter/v2/internal/generated/node"
+	"github.com/maypok86/otter/v2/internal/xruntime"
 )
 
 // testGroup is a group whose commit and publish are recorded and can be replaced.
@@ -64,7 +65,7 @@ func TestGroup_FinishOrder(t *testing.T) {
 	t.Parallel()
 
 	g := newTestGroup()
-	cl, shouldLoad := g.startLoad(1)
+	cl, shouldLoad := g.startLoad(1, 0)
 	require.True(t, shouldLoad)
 	g.onCommit = func(c *call[int, int]) {
 		require.Same(t, c, g.getCall(1), "committed after the call was deleted")
@@ -86,7 +87,7 @@ func TestGroup_FinishWhenCommitPanics(t *testing.T) {
 	t.Parallel()
 
 	g := newTestGroup()
-	cl, _ := g.startLoad(1)
+	cl, _ := g.startLoad(1, 0)
 	g.onCommit = func(*call[int, int]) { panic("weigher") }
 
 	require.Panics(t, func() {
@@ -94,7 +95,7 @@ func TestGroup_FinishWhenCommitPanics(t *testing.T) {
 	})
 	require.Nil(t, g.getCall(1))
 	cl.wait()
-	var pe *panicError
+	var pe *xruntime.PanicError
 	require.ErrorAs(t, cl.err, &pe)
 	require.Empty(t, g.published)
 }
@@ -104,7 +105,7 @@ func TestGroup_FinishWhenCommitExits(t *testing.T) {
 	t.Parallel()
 
 	g := newTestGroup()
-	cl, _ := g.startLoad(1)
+	cl, _ := g.startLoad(1, 0)
 	g.onCommit = func(*call[int, int]) { runtime.Goexit() }
 
 	done := make(chan struct{})
@@ -127,9 +128,9 @@ func TestGroup_LoaderFailures(t *testing.T) {
 		t.Parallel()
 
 		g := newTestGroup()
-		cl, _ := g.startLoad(1)
+		cl, _ := g.startLoad(1, 0)
 		err := g.doCall(context.Background(), cl, func(context.Context, int) (int, error) { panic("loader") })
-		var pe *panicError
+		var pe *xruntime.PanicError
 		require.ErrorAs(t, err, &pe)
 		require.ErrorAs(t, cl.err, &pe)
 		require.Len(t, g.committed, 1)
@@ -139,7 +140,7 @@ func TestGroup_LoaderFailures(t *testing.T) {
 		t.Parallel()
 
 		g := newTestGroup()
-		cl, _ := g.startLoad(1)
+		cl, _ := g.startLoad(1, 0)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -165,8 +166,8 @@ func TestGroup_BulkResults(t *testing.T) {
 		t.Parallel()
 
 		g := newTestGroup()
-		c1, _ := g.startLoad(1)
-		c2, _ := g.startLoad(2)
+		c1, _ := g.startLoad(1, 0)
+		c2, _ := g.startLoad(2, 0)
 		calls := map[int]*call[int, int]{1: c1, 2: c2}
 		err := g.doBulkCall(context.Background(), calls, func(context.Context, []int) (map[int]int, error) {
 			return map[int]int{1: 10, 3: 30}, nil
@@ -184,7 +185,7 @@ func TestGroup_BulkResults(t *testing.T) {
 		t.Parallel()
 
 		g := newTestGroup()
-		c1, _ := g.startLoad(1)
+		c1, _ := g.startLoad(1, 0)
 		err := g.doBulkCall(context.Background(), map[int]*call[int, int]{1: c1}, func(context.Context, []int) (map[int]int, error) {
 			return nil, ErrNotFound
 		})
@@ -205,9 +206,9 @@ func TestGroup_GoexitWhileFinishingBulkKeepsResults(t *testing.T) {
 	g.onCommit = func(*call[int, int]) {
 		exited.Do(runtime.Goexit)
 	}
-	c1, _ := g.startLoad(1)
-	c2, _ := g.startLoad(2)
-	c3, _ := g.startLoad(3)
+	c1, _ := g.startLoad(1, 0)
+	c2, _ := g.startLoad(2, 0)
+	c3, _ := g.startLoad(3, 0)
 	calls := map[int]*call[int, int]{1: c1, 2: c2, 3: c3}
 	done := make(chan struct{})
 	go func() {
@@ -254,7 +255,7 @@ func TestGroup_SubmitRefreshWhenExecutorPanics(t *testing.T) {
 		})
 		require.Nil(t, g.getCall(1))
 		cl.wait()
-		var pe *panicError
+		var pe *xruntime.PanicError
 		require.ErrorAs(t, cl.err, &pe)
 		if task != nil {
 			task()
@@ -268,8 +269,8 @@ func TestGroup_Adopt(t *testing.T) {
 	t.Parallel()
 
 	g := newTestGroup()
-	cl, _ := g.startLoad(1)
-	joined, shouldLoad := g.startLoad(1)
+	cl, _ := g.startLoad(1, 0)
+	joined, shouldLoad := g.startLoad(1, 0)
 	require.False(t, shouldLoad)
 	require.Same(t, cl, joined)
 
@@ -301,60 +302,60 @@ func TestGroup_Authoritative(t *testing.T) {
 	live := nm.Create(1, 1, now+1, 0, 1)
 	expired := nm.Create(1, 1, now, 0, 1)
 	other := nm.Create(1, 2, now+1, 0, 1)
-	prevOf := func(n node.Node[int, int]) previous[int, int] {
+	prevOf := func(n node.Node) previous[int, int] {
 		if n == nil {
 			return previous[int, int]{}
 		}
-		return previous[int, int]{node: n, value: n.Value(), live: !n.HasExpired(now)}
+		return previous[int, int]{node: n, value: nm.Value(n), live: !n.HasExpired(now)}
 	}
 
 	tests := []struct {
 		name string
 		// setup registers the call and returns it, and the key's node when it finishes
-		setup func(g *testGroup) (*call[int, int], node.Node[int, int])
+		setup func(g *testGroup) (*call[int, int], node.Node)
 		want  bool
 	}{
-		{"load over an absent key", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
-			cl, _ := g.startLoad(1)
+		{"load over an absent key", func(g *testGroup) (*call[int, int], node.Node) {
+			cl, _ := g.startLoad(1, 0)
 			return cl, nil
 		}, true},
-		{"load cancelled by a write", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
-			cl, _ := g.startLoad(1)
+		{"load cancelled by a write", func(g *testGroup) (*call[int, int], node.Node) {
+			cl, _ := g.startLoad(1, 0)
 			g.delete(1)
 			return cl, other
 		}, false},
-		{"refresh of an unchanged node", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
+		{"refresh of an unchanged node", func(g *testGroup) (*call[int, int], node.Node) {
 			cl, _ := g.startRefresh(1, live)
 			return cl, live
 		}, true},
-		{"refresh of a replaced node", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
+		{"refresh of a replaced node", func(g *testGroup) (*call[int, int], node.Node) {
 			cl, _ := g.startRefresh(1, live)
 			return cl, other
 		}, false},
-		{"refresh of a removed node", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
+		{"refresh of a removed node", func(g *testGroup) (*call[int, int], node.Node) {
 			cl, _ := g.startRefresh(1, live)
 			return cl, nil
 		}, false},
-		{"refresh of a node that expired in flight", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
+		{"refresh of a node that expired in flight", func(g *testGroup) (*call[int, int], node.Node) {
 			cl, _ := g.startRefresh(1, expired)
 			return cl, expired
 		}, false},
-		{"refresh of an absent key over an expired node", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
+		{"refresh of an absent key over an expired node", func(g *testGroup) (*call[int, int], node.Node) {
 			cl, _ := g.startRefresh(1, nil)
 			return cl, expired
 		}, true},
-		{"refresh of an absent key over a live node", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
+		{"refresh of an absent key over a live node", func(g *testGroup) (*call[int, int], node.Node) {
 			cl, _ := g.startRefresh(1, nil)
 			return cl, live
 		}, false},
-		{"fake call over an absent key", func(*testGroup) (*call[int, int], node.Node[int, int]) {
+		{"fake call over an absent key", func(*testGroup) (*call[int, int], node.Node) {
 			return &call[int, int]{key: 1, isFake: true}, nil
 		}, true},
-		{"fake call over a live node", func(*testGroup) (*call[int, int], node.Node[int, int]) {
+		{"fake call over a live node", func(*testGroup) (*call[int, int], node.Node) {
 			return &call[int, int]{key: 1, isFake: true}, live
 		}, false},
-		{"fake call while the key has its own load", func(g *testGroup) (*call[int, int], node.Node[int, int]) {
-			g.startLoad(1)
+		{"fake call while the key has its own load", func(g *testGroup) (*call[int, int], node.Node) {
+			g.startLoad(1, 0)
 			return &call[int, int]{key: 1, isFake: true}, nil
 		}, false},
 	}

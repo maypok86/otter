@@ -14,9 +14,7 @@
 
 package otter
 
-import (
-	"github.com/maypok86/otter/v2/internal/generated/node"
-)
+import "unsafe"
 
 // reason represents the reason for writing the item to the cache.
 type reason uint8
@@ -26,29 +24,17 @@ const (
 	addReason
 	deleteReason
 	updateReason
-	// reconcileReason reports a weight changed or an expiration time moved earlier by an
-	// in-place update, or an in-place reload of an expired entry, which the eviction policy
-	// observes as a miss.
+	// reconcileReason reports a weight changed by an in-place update, or an expiration time
+	// moved earlier by SetExpiresAfter.
 	reconcileReason
 )
 
-// task is a set of information to update the cache:
-// node, reason for write, difference after node weight change, etc.
-type task[K comparable, V any] struct {
-	n           node.Node[K, V]
-	old         node.Node[K, V]
+// A task records a write for maintenance. Both nodes share the cache's Kind, so
+// runTask can restore their interfaces from the pointers alone.
+type task struct {
+	n           unsafe.Pointer
+	old         unsafe.Pointer
 	writeReason reason
-	// access is how the eviction policy observes an update, or a reconciliation that carries a
-	// reload of an expired entry.
+	// access is how the eviction policy observes an update.
 	access accessKind
-}
-
-// node returns the node contained in the task. If node was not specified, it returns nil.
-func (t *task[K, V]) node() node.Node[K, V] {
-	return t.n
-}
-
-// oldNode returns the old node contained in the task. If old node was not specified, it returns nil.
-func (t *task[K, V]) oldNode() node.Node[K, V] {
-	return t.old
 }

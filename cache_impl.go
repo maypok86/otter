@@ -80,16 +80,17 @@ type cache[K comparable, V any] struct {
 	drainStatus        atomic.Uint32
 	_                  [xruntime.CacheLineSize - 4]byte
 	nodeManager        *node.Manager[K, V]
-	hashmap            *hashmap.Map[K, V, node.Node[K, V]]
-	evictionPolicy     *policy[K, V]
-	timerWheel         *expiration.Wheel[K, V]
+	hashmap            *hashmap.Map[K, node.Node]
+	evictionPolicy     *policy[K]
+	timerWheel         *expiration.Wheel
 	stats              stats.Recorder
 	statsSnapshoter    stats.Snapshoter
+	statsByCause       stats.EvictionCauseRecorder
 	logger             Logger
 	clock              timeSource
 	statsClock         *realSource
-	readBuffer         *lossy.Striped[K, V]
-	writeBuffer        *queue.MPSC[task[K, V]]
+	readBuffer         *lossy.Striped
+	writeBuffer        *queue.MPSC[task]
 	executor           func(fn func())
 	singleflight       *group[K, V]
 	evictionMutex      sync.Mutex
@@ -144,8 +145,12 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 	var logger Logger = &safeLogger{logger: o.getLogger()}
 	var statsRecorder stats.Recorder = &stats.NoopRecorder{}
 	var statsSnapshoter stats.Snapshoter = &stats.NoopRecorder{}
+	var statsByCause stats.EvictionCauseRecorder
 	if withStats {
 		statsRecorder = &safeRecorder{recorder: o.StatsRecorder, logger: logger}
+		if byCause, ok := o.StatsRecorder.(stats.EvictionCauseRecorder); ok {
+			statsByCause = &safeCauseRecorder{recorder: byCause, logger: logger}
+		}
 		if snapshoter, ok := o.StatsRecorder.(stats.Snapshoter); ok {
 			statsSnapshoter = snapshoter
 		}
@@ -153,9 +158,10 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 
 	c := &cache[K, V]{
 		nodeManager:        nodeManager,
-		hashmap:            hashmap.NewWithSize[K, V, node.Node[K, V]](nodeManager, o.getInitialCapacity()),
+		hashmap:            hashmap.NewWithSize[K, node.Node](nodeManager, o.getInitialCapacity()),
 		stats:              statsRecorder,
 		statsSnapshoter:    statsSnapshoter,
+		statsByCause:       statsByCause,
 		logger:             logger,
 		singleflight:       &group[K, V]{},
 		executor:           o.getExecutor(),
@@ -175,7 +181,7 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 	c.singleflight.publish = c.publish
 	// read on every refresh, so that tests can replace the executor
 	c.singleflight.executor = func(fn func()) { c.executor(fn) }
-	c.singleflight.nodeOf = func(key K) node.Node[K, V] { return c.hashmap.Get(key) }
+	c.singleflight.nodeOf = func(key K) node.Node { return c.hashmap.Get(key) }
 
 	if withStats {
 		c.statsClock.Init()
@@ -188,11 +194,11 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 			//nolint:gosec // there's no overflow
 			expectedSize = min(maximum, uint64(o.getInitialCapacity()))
 		}
-		c.evictionPolicy = newPolicy[K, V](withWeight, expectedSize, c.evictNode)
+		c.evictionPolicy = newPolicy[K](nodeManager.Kind, withWeight, expectedSize, nodeManager.KeyOffset(), c.evictNode)
 	}
 
 	if o.ExpiryCalculator != nil {
-		c.timerWheel = expiration.NewWheel(nodeManager)
+		c.timerWheel = expiration.NewWheel(nodeManager.Kind)
 	}
 
 	c.withExpiration = o.ExpiryCalculator != nil
@@ -204,8 +210,8 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 	c.withMaintenance = c.withEviction || c.withExpiration
 
 	if c.withMaintenance {
-		c.readBuffer = lossy.NewStriped(maxStripedBufferSize, nodeManager)
-		c.writeBuffer = queue.NewMPSC[task[K, V]](minWriteBufferSize, maxWriteBufferSize)
+		c.readBuffer = lossy.NewStriped(maxStripedBufferSize, nodeManager.Kind)
+		c.writeBuffer = queue.NewMPSC[task](minWriteBufferSize, maxWriteBufferSize)
 	}
 	if c.withTime {
 		c.clock.Init()
@@ -216,7 +222,7 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 		// goroutine returns by itself once the cache is collected.
 		c.stop = make(chan struct{})
 		c.done = make(chan struct{})
-		go periodicCleanUp(weak.Make(c), c.stop, c.done)
+		go periodicCleanUp(weak.Make(c), nil, nil, c.stop, c.done)
 	}
 
 	if c.withEviction {
@@ -229,7 +235,7 @@ func newCache[K comparable, V any](o *Options[K, V]) *cache[K, V] {
 // newNode creates a node for a write whose weight and timestamps have already been computed.
 // With updatable, the node can have its value replaced in place: a value that would be kept
 // inline is kept behind an atomic pointer instead.
-func (c *cache[K, V]) newNode(key K, value V, weight uint32, expiresAt, refreshableAt int64, updatable bool) node.Node[K, V] {
+func (c *cache[K, V]) newNode(key K, value V, weight uint32, expiresAt, refreshableAt int64, updatable bool) node.Node {
 	if updatable {
 		return c.nodeManager.CreateUpdatable(key, value, expiresAt, refreshableAt, weight)
 	}
@@ -237,9 +243,9 @@ func (c *cache[K, V]) newNode(key K, value V, weight uint32, expiresAt, refresha
 }
 
 // writeEntry describes a write before it is applied: the new value and weight with the
-// timestamps of the node it replaces, which are kept unless the calculators change them. old is
-// nil for a creation, which sees no timestamps.
-func (c *cache[K, V]) writeEntry(key K, value V, weight uint32, old node.Node[K, V], nanos int64) Entry[K, V] {
+// timestamps of the entry it replaces, which are kept unless the calculators change them. old is
+// what the mutation found, nil for a creation, which sees no timestamps.
+func (c *cache[K, V]) writeEntry(key K, value V, weight uint32, old *previous[K, V], nanos int64) Entry[K, V] {
 	nowNano := noTime
 	if c.withTime {
 		nowNano = nanos
@@ -247,12 +253,17 @@ func (c *cache[K, V]) writeEntry(key K, value V, weight uint32, old node.Node[K,
 
 	expiresAt := unreachableExpiresAt
 	if c.withExpiration && old != nil {
-		expiresAt = old.ExpiresAt()
+		// A read that moved the deadline while the mutation ran user code comes before the
+		// write, unless it moved it to before nowNano, when the mutation found the entry live.
+		expiresAt = old.node.ExpiresAt()
+		if expiresAt <= old.nowNano {
+			expiresAt = old.nodeExpiresAt
+		}
 	}
 
 	refreshableAt := unreachableRefreshableAt
 	if c.withRefresh && old != nil {
-		refreshableAt = old.RefreshableAt()
+		refreshableAt = old.node.RefreshableAt()
 	}
 
 	return Entry[K, V]{
@@ -265,7 +276,12 @@ func (c *cache[K, V]) writeEntry(key K, value V, weight uint32, old node.Node[K,
 	}
 }
 
-func (c *cache[K, V]) nodeToEntry(n node.Node[K, V], nanos int64) Entry[K, V] {
+func (c *cache[K, V]) nodeToEntry(n node.Node, nanos int64) Entry[K, V] {
+	return c.nodeValueToEntry(n, c.nodeManager.Value(n), nanos)
+}
+
+// nodeValueToEntry is nodeToEntry with the value the caller loaded from the node.
+func (c *cache[K, V]) nodeValueToEntry(n node.Node, value V, nanos int64) Entry[K, V] {
 	nowNano := noTime
 	if c.withTime {
 		nowNano = nanos
@@ -282,8 +298,8 @@ func (c *cache[K, V]) nodeToEntry(n node.Node[K, V], nanos int64) Entry[K, V] {
 	}
 
 	return Entry[K, V]{
-		Key:               n.Key(),
-		Value:             n.Value(),
+		Key:               c.nodeManager.Key(n),
+		Value:             value,
 		Weight:            n.Weight(),
 		ExpiresAtNano:     expiresAt,
 		RefreshableAtNano: refreshableAt,
@@ -299,34 +315,53 @@ func (c *cache[K, V]) has(key K) bool {
 
 // GetIfPresent returns the value associated with the key in this cache.
 func (c *cache[K, V]) GetIfPresent(key K) (V, bool) {
-	nowNano := c.clock.NowNano()
-	n := c.getNode(key, nowNano)
-	if n == nil {
-		return zeroValue[V](), false
+	// A plain lookup never starts a refresh. Without expiration it needs
+	// neither the clock nor the node's expiration and read-expiry checks.
+	if c.withExpiration {
+		n, value := c.getNode(key, c.clock.NowNano())
+		return value, n != nil
 	}
-
-	return n.Value(), true
-}
-
-// getNode returns the node associated with the key in this cache.
-func (c *cache[K, V]) getNode(key K, nowNano int64) node.Node[K, V] {
 	n := c.hashmap.Get(key)
 	if n == nil {
-		c.stats.RecordMisses(1)
-		if c.drainStatus.Load() == required {
-			c.scheduleDrainBuffers()
-		}
-		return nil
+		c.onLookupMiss()
+		return zeroValue[V](), false
+	}
+	value := c.nodeManager.Value(n)
+	c.afterRead(n, true)
+	return value, true
+}
+
+// onLookupMiss also resumes maintenance if an earlier drain left work behind.
+func (c *cache[K, V]) onLookupMiss() {
+	c.stats.RecordMisses(1)
+	if c.drainStatus.Load() == required {
+		c.scheduleDrainBuffers()
+	}
+}
+
+// getNode returns the node associated with the key in this cache, and its value. The value is
+// loaded once and is the one ExpireAfterRead is shown, so a read that returns it comes before an
+// update in place that replaces it.
+func (c *cache[K, V]) getNode(key K, nowNano int64) (n node.Node, value V) {
+	n = c.hashmap.Get(key)
+	if n == nil {
+		c.onLookupMiss()
+		return nil, value
 	}
 	if n.HasExpired(nowNano) {
 		c.stats.RecordMisses(1)
 		c.scheduleDrainBuffers()
-		return nil
+		return nil, value
 	}
 
-	c.afterRead(n, nowNano, true, true)
+	if c.withReadExpiry {
+		value = c.calcExpiresAtAfterRead(n, nowNano)
+	} else {
+		value = c.nodeManager.Value(n)
+	}
+	c.afterRead(n, true)
 
-	return n
+	return n, value
 }
 
 // getNodeQuietly returns the node associated with the key in this cache.
@@ -334,7 +369,7 @@ func (c *cache[K, V]) getNode(key K, nowNano int64) node.Node[K, V] {
 // Unlike getNode, this function does not produce any side effects
 // such as updating statistics or the eviction policy. As in getNode, a node that a write is
 // replacing or removing is the key's node until the write changes the table.
-func (c *cache[K, V]) getNodeQuietly(key K, nowNano int64) node.Node[K, V] {
+func (c *cache[K, V]) getNodeQuietly(key K, nowNano int64) node.Node {
 	n := c.hashmap.Get(key)
 	if n == nil || n.HasExpired(nowNano) {
 		return nil
@@ -343,13 +378,9 @@ func (c *cache[K, V]) getNodeQuietly(key K, nowNano int64) node.Node[K, V] {
 	return n
 }
 
-func (c *cache[K, V]) afterRead(got node.Node[K, V], nowNano int64, recordHit, calcExpiresAt bool) {
+func (c *cache[K, V]) afterRead(got node.Node, recordHit bool) {
 	if recordHit {
 		c.stats.RecordHits(1)
-	}
-
-	if calcExpiresAt {
-		c.calcExpiresAtAfterRead(got, nowNano)
 	}
 
 	delayable := c.skipReadBuffer() || c.readBuffer.Add(got) != lossy.Full
@@ -377,12 +408,12 @@ func (c *cache[K, V]) SetIfAbsent(key K, value V) (V, bool) {
 	return c.set(key, value, true)
 }
 
-func (c *cache[K, V]) calcExpiresAtAfterRead(n node.Node[K, V], nowNano int64) {
-	if !c.withReadExpiry {
-		return
-	}
-
-	entry := c.nodeToEntry(n, nowNano)
+// calcExpiresAtAfterRead moves the deadline of n as ExpireAfterRead asks for the entry with the
+// value it loads, and returns that value for the read to return. The cache must have read expiry
+// (withReadExpiry).
+func (c *cache[K, V]) calcExpiresAtAfterRead(n node.Node, nowNano int64) V {
+	value, valuePtr, valueWord := c.nodeManager.ValueAndIdentity(n)
+	entry := c.nodeValueToEntry(n, value, nowNano)
 	// The new deadline is derived from the entry the calculator was shown, so it may only replace
 	// that entry's deadline. A writer can store a new deadline in place in the meantime, and
 	// comparing against a fresh read of the node would revert it to one derived from the old value.
@@ -391,20 +422,29 @@ func (c *cache[K, V]) calcExpiresAtAfterRead(n node.Node[K, V], nowNano int64) {
 		// absent: moving the deadline of an expired entry would bring it back. The clock is
 		// read again only here, since the deadline rarely moves (see expireTolerance).
 		if entry.ExpiresAtNano <= c.clock.NowNano() {
-			return
+			return value
+		}
+		// The read returns value, so it comes before an update in place that replaced the value
+		// while the calculator ran, and the update's deadline stands. The CAS alone would not
+		// tell: the update may store the very deadline the entry had, for example when the clock
+		// has not moved. An update in the few instructions between this check and the CAS still
+		// can, as the writer stores the value before the deadline.
+		if _, p, w := c.nodeManager.ValueAndIdentity(n); p != valuePtr || w != valueWord {
+			return value
 		}
 		n.CASExpiresAt(entry.ExpiresAtNano, next)
 	}
+	return value
 }
 
 // GetEntry returns the cache entry associated with the key in this cache.
 func (c *cache[K, V]) GetEntry(key K) (Entry[K, V], bool) {
 	nowNano := c.clock.NowNano()
-	n := c.getNode(key, nowNano)
+	n, value := c.getNode(key, nowNano)
 	if n == nil {
 		return Entry[K, V]{}, false
 	}
-	return c.nodeToEntry(n, nowNano), true
+	return c.nodeValueToEntry(n, value, nowNano), true
 }
 
 // GetEntryQuietly returns the cache entry associated with the key in this cache.
@@ -437,7 +477,7 @@ func (c *cache[K, V]) SetExpiresAfter(key K, expiresAfter time.Duration) {
 // setExpiresAt is SetExpiresAfter with the deadline that deadline returns for the current time.
 func (c *cache[K, V]) setExpiresAt(key K, deadline func(nowNano int64) int64) {
 	var (
-		n       node.Node[K, V]
+		n       node.Node
 		nowNano int64
 		earlier bool
 	)
@@ -445,7 +485,7 @@ func (c *cache[K, V]) setExpiresAt(key K, deadline func(nowNano int64) int64) {
 	// the deadline before its calculator runs and stores the result after, so a deadline set
 	// without the lock in between would be overwritten with one computed from the former. The
 	// clock is read under the lock too, as in mutate.
-	c.hashmap.Compute(key, func(cur node.Node[K, V]) node.Node[K, V] {
+	c.hashmap.Compute(key, func(cur node.Node) node.Node {
 		if cur == nil {
 			return nil
 		}
@@ -467,14 +507,15 @@ func (c *cache[K, V]) setExpiresAt(key K, deadline func(nowNano int64) int64) {
 	if n == nil {
 		return
 	}
-	c.afterRead(n, nowNano, false, false)
 	if earlier {
 		// The read buffer may drop the access, and the node would then wait in the timer wheel's
-		// bucket for its former deadline, so an earlier deadline goes through the write buffer,
-		// as for an in-place write. A later one needs nothing: the wheel re-checks the node when
-		// its former bucket expires.
+		// bucket for its former deadline, so an earlier deadline goes through the write buffer. A
+		// later one needs nothing: the wheel re-checks the node when its former bucket expires.
+		// The task goes first, as for a write: afterRead may submit a drain to an executor that
+		// calls runtime.Goexit.
 		c.afterWriteTask(newTask(n, nil, reconcileReason))
 	}
+	c.afterRead(n, false)
 }
 
 // SetRefreshableAfter specifies that each entry should be eligible for reloading once a fixed duration has elapsed.
@@ -493,7 +534,7 @@ func (c *cache[K, V]) SetRefreshableAfter(key K, refreshableAfter time.Duration)
 // setRefreshableAt is SetRefreshableAfter with the time that deadline returns for the current time.
 func (c *cache[K, V]) setRefreshableAt(key K, deadline func(nowNano int64) int64) {
 	// Under the key's bucket lock, as for setExpiresAt.
-	c.hashmap.Compute(key, func(n node.Node[K, V]) node.Node[K, V] {
+	c.hashmap.Compute(key, func(n node.Node) node.Node {
 		if n == nil {
 			return nil
 		}
@@ -504,10 +545,22 @@ func (c *cache[K, V]) setRefreshableAt(key K, deadline func(nowNano int64) int64
 	})
 }
 
+const invalidKey = "otter: key must compare equal to itself"
+
+// Neither the cache nor singleflight can remove a key that does not equal itself.
+func checkKey[K comparable](key K) {
+	if !xruntime.IsReflexive(key) {
+		panic(invalidKey)
+	}
+}
+
 func (c *cache[K, V]) set(key K, value V, onlyIfAbsent bool) (V, bool) {
+	checkKey(key)
 	m := c.mutate(key, fromCaller, func(prev previous[K, V]) (mutationOp, V) {
 		if onlyIfAbsent && prev.live {
-			c.calcExpiresAtAfterRead(prev.node, prev.nowNano)
+			if c.withReadExpiry {
+				c.calcExpiresAtAfterRead(prev.node, prev.nowNano)
+			}
 			return opKeep, value
 		}
 		return opWrite, value
@@ -518,7 +571,7 @@ func (c *cache[K, V]) set(key K, value V, onlyIfAbsent bool) (V, bool) {
 		return value, true
 	}
 	if onlyIfAbsent {
-		c.afterRead(m.node, m.nowNano, false, false)
+		c.afterRead(m.node, false)
 	}
 	return m.value, false
 }
@@ -570,8 +623,8 @@ func (c *cache[K, V]) ComputeIfAbsent(
 	mappingFunc func() (newValue V, cancel bool),
 ) (V, bool) {
 	nowNano := c.clock.NowNano()
-	if n := c.getNode(key, nowNano); n != nil {
-		return n.Value(), true
+	if n, value := c.getNode(key, nowNano); n != nil {
+		return value, true
 	}
 
 	return c.doCompute(key, func(oldValue V, found bool) (newValue V, op ComputeOp) {
@@ -636,6 +689,7 @@ func (c *cache[K, V]) doCompute(
 	remappingFunc func(oldValue V, found bool) (newValue V, op ComputeOp),
 	recordStats bool,
 ) (V, bool) {
+	checkKey(key)
 	var (
 		result     V
 		op         ComputeOp
@@ -654,7 +708,7 @@ func (c *cache[K, V]) doCompute(
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					panicErr = newPanicError(r)
+					panicErr = xruntime.NewPanicError(r)
 				}
 			}()
 
@@ -687,6 +741,9 @@ func (c *cache[K, V]) doCompute(
 	if notValidOp {
 		panic(fmt.Sprintf("otter: invalid ComputeOp: %d", op))
 	}
+	c.publish(m)
+	// recorded after the mutation is published, so that a recorder that calls runtime.Goexit
+	// cannot keep the change out of the policies
 	if recordStats {
 		if m.live {
 			c.stats.RecordHits(1)
@@ -694,23 +751,70 @@ func (c *cache[K, V]) doCompute(
 			c.stats.RecordMisses(1)
 		}
 	}
-	c.publish(m)
 	if m.next == nil {
 		return zeroValue[V](), false
 	}
 	// The node may be updated in place by another writer once the bucket lock is released, so
-	// the result is the value seen under the lock, not m.next.Value().
+	// the result is the value seen under the lock, not c.nodeManager.Value(m.next).
 	return result, true
 }
 
-type refreshableKey[K comparable, V any] struct {
-	key K
-	old node.Node[K, V]
+// startRefresh registers a refresh of key and returns its call, or returns the call already
+// registered for key. shouldLoad reports that the caller registered the call and must run it.
+//
+// The refresh's base, the key's live node (nil if absent or expired), is read and the call
+// registered under the key's bucket lock. A write or an invalidation cancels the key's calls under
+// the same lock, before it publishes its change. So it either comes before the registration, and
+// the refresh starts from what it wrote, or cancels the refresh; and a refresh requested after the
+// change is visible never joins a call that the change cancelled.
+//
+// A refresh that a read starts (!isManual) is not registered if the key's node is fresh by then, having
+// been refreshed or replaced since the read, or the key is gone: there is nothing left to refresh,
+// and cl is nil. Without this, every read that saw the key stale before the first refresh
+// completed would reload it again.
+//
+// again is the manual refresh's way to run a refresh registered in place of a load it joins,
+// if the load fails for its owner's context (see loadAgain); it is nil for a refresh that a read
+// starts, which never joins a load.
+func (c *cache[K, V]) startRefresh(
+	key K,
+	isManual bool,
+	nowNano int64,
+	again func(s *call[K, V]),
+) (cl *call[K, V], shouldLoad bool) {
+	// fast path: a read that saw a change does not find the calls the change cancelled. A call is
+	// joined only if it was started from the key's live node, or from an absent key that is
+	// still absent, and has not committed (see group.startRefresh); then it is not superseded
+	// either. A load is joined only under the lock, see call.again.
+	if cl := c.singleflight.getCall(key); cl != nil && cl.isRefresh && !cl.committed.Load() {
+		if n := c.getNodeQuietly(key, nowNano); cl.base == n && (n == nil || n.IsAlive()) {
+			return cl, false
+		}
+	}
+	c.hashmap.Compute(key, func(current node.Node) node.Node {
+		// The time is read again under the lock, as a mutation does: the entry may have expired
+		// while the refresh waited for it, and a load of the key registered since must not be
+		// replaced by a refresh of the expired value.
+		nowNano = max(nowNano, c.clock.NowNano())
+		var base node.Node
+		if current != nil && !current.HasExpired(nowNano) {
+			base = current
+		}
+		if !isManual && (base == nil || base.IsFresh(nowNano)) {
+			return current
+		}
+		cl, shouldLoad = c.singleflight.startRefresh(key, base)
+		if !shouldLoad && !cl.isRefresh && again != nil && cl.again == nil {
+			cl.again = &loadAgain[K, V]{submit: again}
+		}
+		return current
+	})
+	return cl, shouldLoad
 }
 
 func (c *cache[K, V]) refreshKey(
 	ctx context.Context,
-	rk refreshableKey[K, V],
+	key K,
 	loader Loader[K, V],
 	isManual bool,
 ) <-chan RefreshResult[K, V] {
@@ -734,8 +838,18 @@ func (c *cache[K, V]) refreshKey(
 		// and the read returns the value it found. submitRefresh has finished the call by then.
 		defer recoverCallback(c.logger, "Panicked while starting a refresh")
 	}
+	var again func(s *call[K, V])
+	if isManual {
+		again = func(s *call[K, V]) {
+			defer recoverCallback(c.logger, "Panicked while starting a refresh")
+			c.singleflight.submitRefresh([]*call[K, V]{s}, func() { c.refreshTask(ctx, s, loader, nil) })
+		}
+	}
 	nowNano := c.clock.NowNano()
-	cl, shouldLoad := c.singleflight.startRefresh(rk.key, rk.old)
+	cl, shouldLoad := c.startRefresh(key, isManual, nowNano, again)
+	if cl == nil {
+		return ch
+	}
 	if !shouldLoad {
 		// A load or refresh of the key is in flight, and its result is all there is to report.
 		// A task that waited for it would take an executor slot for the whole load: with an
@@ -744,46 +858,46 @@ func (c *cache[K, V]) refreshKey(
 		// goroutine of its own, and the error is logged by the call's owner.
 		if isManual {
 			go func() {
-				cl.wait()
-				ch <- cl.refreshResult()
+				ch <- joinedResult(cl)
 			}()
 		}
 		return ch
 	}
-	if !isManual {
-		if n := c.refreshedMeanwhile(rk.key, nowNano); n != nil {
-			c.singleflight.adopt(cl, n.Value(), c.expiresAtOf(n), n)
-			return ch
-		}
-	}
-
-	c.singleflight.submitRefresh([]*call[K, V]{cl}, func() {
-		// Deferred, so that a loader that calls runtime.Goexit is reported like one that panics.
-		defer func() {
-			if cl.err != nil && !cl.isNotFound {
-				c.logger.Error(ctx, "Returned an error during the refreshing", cl.err)
-			}
-
-			if isManual {
-				ch <- cl.refreshResult()
-			}
-		}()
-
-		// the loader is called in a closure, see doCall
-		refresher := func(ctx context.Context, key K) (V, error) {
-			if rk.old != nil {
-				return loader.Reload(ctx, key, rk.old.Value())
-			}
-			return loader.Load(ctx, key)
-		}
-
-		//nolint:errcheck // there is no need to check error
-		_ = c.wrapRefresh(func() error {
-			return c.singleflight.doCall(ctx, cl, refresher)
-		})
-	})
+	c.singleflight.submitRefresh([]*call[K, V]{cl}, func() { c.refreshTask(ctx, cl, loader, ch) })
 
 	return ch
+}
+
+// refreshTask runs cl, a refresh that the caller registered, with loader, logs its error, and
+// sends its result to ch unless ch is nil.
+func (c *cache[K, V]) refreshTask(ctx context.Context, cl *call[K, V], loader Loader[K, V], ch chan<- RefreshResult[K, V]) {
+	// Deferred, so that a loader that calls runtime.Goexit is reported like one that panics. The
+	// result is sent from a defer of its own, which runs after the log: a Logger.Error that calls
+	// runtime.Goexit would skip the rest of a deferred function shared with it, and the caller
+	// would wait for the channel forever.
+	if ch != nil {
+		defer func() {
+			ch <- cl.refreshResult()
+		}()
+	}
+	defer func() {
+		if cl.err != nil && !cl.isNotFound {
+			c.logger.Error(ctx, "Returned an error during the refreshing", cl.err)
+		}
+	}()
+
+	// the loader is called in a closure, see doCall
+	refresher := func(ctx context.Context, key K) (V, error) {
+		if cl.base != nil {
+			return loader.Reload(ctx, key, c.nodeManager.Value(cl.base))
+		}
+		return loader.Load(ctx, key)
+	}
+
+	//nolint:errcheck // there is no need to check error
+	_ = c.wrapRefresh(func() error {
+		return c.singleflight.doCall(ctx, cl, refresher)
+	})
 }
 
 // Get returns the value associated with key in this cache, obtaining that value from loader if necessary.
@@ -810,23 +924,30 @@ func (c *cache[K, V]) Get(ctx context.Context, key K, loader Loader[K, V]) (V, e
 	c.singleflight.init()
 
 	nowNano := c.clock.NowNano()
-	n := c.getNode(key, nowNano)
+	// The value is read before the refresh starts: the node may be updated in place by then
+	// (with a synchronous executor, by the refresh itself).
+	n, value := c.getNode(key, nowNano)
 	if n != nil {
-		// Read before the refresh starts: the node may be updated in place by then (with a
-		// synchronous executor, by the refresh itself).
-		value := n.Value()
 		// A node that is being removed is not fresh either, but there is nothing to refresh. It is
-		// checked after IsFresh: a node retired in between would pass the check before.
+		// checked after IsFresh: a node retired in between would pass the check before. A node is
+		// retired after OnAtomicDeletion, so a refresh requested while the listener runs waits for
+		// the bucket lock, and then finds the key's new node.
 		if !n.IsFresh(nowNano) && n.IsAlive() {
-			c.refreshKey(ctx, refreshableKey[K, V]{
-				key: n.Key(),
-				old: n,
-			}, loader, false)
+			c.refreshKey(ctx, c.nodeManager.Key(n), loader, false)
 		}
 		return value, nil
 	}
 
+	checkKey(key)
 	for {
+		// A Get whose context has ended does not start a load: the load would fail for its
+		// context, and a waiter with a live context that joined it would retry, so callers that
+		// give up could keep it from loading the key. A key invalidated faster than it loads
+		// refuses every load, and the loader may ignore ctx: checked before each retry as well,
+		// ctx bounds the wait whatever the loader does.
+		if err := ctx.Err(); err != nil {
+			return zeroValue[V](), err
+		}
 		value, retry, err := c.loadOrJoin(ctx, key, loader, nowNano)
 		if !retry {
 			return value, err
@@ -844,7 +965,7 @@ func (c *cache[K, V]) loadOrJoin(
 	loader Loader[K, V],
 	nowNano int64,
 ) (value V, retry bool, err error) {
-	cl, shouldLoad := c.singleflight.startLoad(key)
+	cl, shouldLoad := c.singleflight.startLoad(key, nowNano)
 	if shouldLoad {
 		// Re-check the map before loading. The getNode above runs before this
 		// call slot is claimed, so it can miss a value that a concurrently
@@ -902,7 +1023,7 @@ func (c *cache[K, V]) commitCall(cl *call[K, V]) mutation[K, V] {
 	m := c.mutate(cl.key, from, func(prev previous[K, V]) (mutationOp, V) {
 		// From here on, an eviction or expiration of the key drops the call (see
 		// group.deleteOnRemoval): it can no longer bring the removed value back.
-		cl.committed = true
+		cl.committed.Store(true)
 		if !cl.isRefresh && prev.live {
 			// A load starts on a miss, so a write has given the key a value during the load. The
 			// write may not have cancelled the load: a write that inserts or replaces a node
@@ -914,16 +1035,31 @@ func (c *cache[K, V]) commitCall(cl *call[K, V]) mutation[K, V] {
 			return opKeep, cl.value
 		}
 		authoritative := c.singleflight.authoritative(cl, prev, prev.nowNano)
-		// A failed load reports its error: no value of the key is involved.
 		cl.refused = !authoritative && (cl.isRefresh || cl.err == nil)
 		if authoritative && cl.isNotFound {
 			return opInvalidate, cl.value
 		}
 		if cl.err != nil {
-			// A failed refresh of an absent key leaves an expired node that it matched as it is.
-			if authoritative && cl.isRefresh && prev.live && c.withRefresh {
-				entry := c.nodeToEntry(prev.node, prev.nowNano)
-				prev.node.SetRefreshableAt(refreshableAtAfterWrite(c.refreshCalculator, reloadFailure, entry, entry.Value, cl.err, prev.nowNano))
+			// A failed load reports its error: no value of the key is involved. A failed refresh
+			// of an absent key leaves an expired node that it matched as it is.
+			if authoritative && cl.again != nil && cl.failedForOwner() {
+				// The failure comes from the context of the Get or BulkGet that ran the load and says
+				// nothing about the key, and a manual refresh, which no context cancels, waits
+				// for it: the refresh loads the key again, as a joined Get would. Registered here,
+				// the refresh starts from the state the load found and is cancelled by every
+				// change since the request, as the load would have been.
+				cl.again.successor = c.singleflight.succeed(cl)
+			}
+			if authoritative && cl.isRefresh && prev.live {
+				// A failed refresh of a live value keeps it, and a Get that joined the refresh
+				// after missing the key returns that value, as a hit would: the reload's error
+				// is not a result of the Get's own load. Set first: the refresh calculator below
+				// may panic, and the waiters would then get that panic.
+				cl.refused = true
+				if c.withRefresh {
+					entry := c.nodeToEntry(prev.node, prev.nowNano)
+					prev.node.SetRefreshableAt(refreshableAtAfterWrite(c.refreshCalculator, reloadFailure, entry, entry.Value, cl.err, prev.nowNano))
+				}
 			}
 			return opKeep, cl.value
 		}
@@ -949,59 +1085,65 @@ func (c *cache[K, V]) commitCall(cl *call[K, V]) mutation[K, V] {
 // under the key's bucket lock, where cl is marked committed: an eviction or expiration of the
 // value after that drops cl (group.deleteOnRemoval), so that a Get that starts after the removal
 // does not join cl and get the removed value. Read without the lock, the value could be removed
-// before cl is finished, and cl would stay registered with it. The node is nil if the key has
-// no live value any more.
-func (c *cache[K, V]) readForAdoption(cl *call[K, V], nowNano int64) (value V, expiresAt int64, live node.Node[K, V]) {
-	c.hashmap.Compute(cl.key, func(n node.Node[K, V]) node.Node[K, V] {
-		if n != nil && !n.HasExpired(nowNano) {
-			value, expiresAt, live = n.Value(), c.expiresAtOf(n), n
-			cl.committed = true
+// before cl is finished, and cl would stay registered with it. With expiration, the clock is read
+// under the lock too, as in mutate and startRefresh: an entry that expired since the lookup
+// missed or while waiting for the lock is not adopted, and if the clock panics or calls
+// runtime.Goexit, cl is abandoned so waiters and later loads do not block on it. The node is nil
+// if the key has no live value any more.
+func (c *cache[K, V]) readForAdoption(cl *call[K, V], nowNano int64) (value V, expiresAt int64, live node.Node) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		r := recover()
+		c.singleflight.abandonCall(cl, abandonmentError(r))
+		if r != nil {
+			panic(r)
+		}
+	}()
+	c.hashmap.Compute(cl.key, func(n node.Node) node.Node {
+		if n == nil {
+			return nil
+		}
+		if c.withExpiration {
+			nowNano = max(nowNano, c.clock.NowNano())
+		}
+		if !n.HasExpired(nowNano) {
+			value, expiresAt, live = c.nodeManager.Value(n), c.expiresAtOf(n), n
+			cl.committed.Store(true)
 		}
 		return n
 	})
+	completed = true
 	return value, expiresAt, live
 }
 
 // valueAfterRefusal returns the value that a Get or BulkGet takes from a call whose value the
-// cache refused (call.refused): a write or an invalidation cancelled it, or the node a refresh
-// was requested for was replaced or expired, so the value is not one the key had. The key's live
+// cache refused (call.refused): a write or an invalidation cancelled it, the node a refresh
+// was requested for was replaced or expired, so the value is not one the key had, or a refresh
+// of a live value failed, which keeps the value. The key's live
 // value is returned, as a hit would return it; ok is false if there is none, and the key is
 // loaded again. A load that an invalidation cancelled may have read its data source before the
 // change that the invalidation follows.
 func (c *cache[K, V]) valueAfterRefusal(key K) (value V, ok bool) {
 	if n := c.getNodeQuietly(key, c.clock.NowNano()); n != nil {
-		return n.Value(), true
+		return c.nodeManager.Value(n), true
 	}
 	return zeroValue[V](), false
 }
 
 // expiresAtOf returns when n expires, or 0 if entries do not expire (see call.expiresAt).
-func (c *cache[K, V]) expiresAtOf(n node.Node[K, V]) int64 {
+func (c *cache[K, V]) expiresAtOf(n node.Node) int64 {
 	if !c.withExpiration {
 		return 0
 	}
 	return n.ExpiresAt()
 }
 
-// refreshedMeanwhile returns the node of key if it is live and fresh, so that a refresh that a
-// read requested when it saw the key stale is no longer needed: the node has been refreshed or
-// replaced since. A refresh frees its call slot only after it has published its value, so a
-// refresh that has won the slot sees one that completed meanwhile. Without this check, every read
-// that saw the key stale before the first refresh completed would reload it again.
-//
-// The skipped refresh is finished with the value of the returned node, since a Get of the key
-// may join its call: that is the value the Get would read. A key that has been removed or has
-// expired is refreshed as before, as there is no value to give.
-func (c *cache[K, V]) refreshedMeanwhile(key K, nowNano int64) node.Node[K, V] {
-	if n := c.getNodeQuietly(key, nowNano); n != nil && n.IsFresh(nowNano) {
-		return n
-	}
-	return nil
-}
-
 func (c *cache[K, V]) bulkRefreshKeys(
 	ctx context.Context,
-	rks []refreshableKey[K, V],
+	keys []K,
 	bulkLoader BulkLoader[K, V],
 	isManual bool,
 ) <-chan []RefreshResult[K, V] {
@@ -1012,7 +1154,7 @@ func (c *cache[K, V]) bulkRefreshKeys(
 	if isManual {
 		ch = make(chan []RefreshResult[K, V], 1)
 	}
-	if len(rks) == 0 {
+	if len(keys) == 0 {
 		if isManual {
 			ch <- []RefreshResult[K, V]{}
 		}
@@ -1024,41 +1166,60 @@ func (c *cache[K, V]) bulkRefreshKeys(
 		// as in refreshKey
 		defer recoverCallback(c.logger, "Panicked while starting a refresh")
 	}
+	var again func(s *call[K, V])
+	if isManual {
+		again = func(s *call[K, V]) {
+			defer recoverCallback(c.logger, "Panicked while starting a refresh")
+			c.singleflight.submitRefresh([]*call[K, V]{s}, func() {
+				c.bulkRefreshTask(ctx, bulkLoader, map[K]*call[K, V]{s.key: s}, nil)
+			})
+		}
+	}
 	nowNano := c.clock.NowNano()
 	var (
 		toLoadCalls   map[K]*call[K, V]
 		toReloadCalls map[K]*call[K, V]
 		foundCalls    []*call[K, V]
 		owned         []*call[K, V]
+		registered    bool
 	)
-	for i, rk := range rks {
-		cl, shouldLoad := c.singleflight.startRefresh(rk.key, rk.old)
-		if shouldLoad && !isManual {
-			if n := c.refreshedMeanwhile(rk.key, nowNano); n != nil {
-				c.singleflight.adopt(cl, n.Value(), c.expiresAtOf(n), n)
-				continue
-			}
+	// startRefresh reads the clock again under each key's bucket lock. If it panics or calls
+	// runtime.Goexit for a key, the calls registered for the earlier keys are finished here, as
+	// submitRefresh does: left registered, they would block every later load of their keys.
+	// Deferred after recoverCallback, so that it runs first and the panic is still logged.
+	defer func() {
+		if registered {
+			return
 		}
+		r := recover()
+		c.singleflight.abandon(owned, r)
+		if r != nil {
+			panic(r)
+		}
+	}()
+	for i, key := range keys {
+		cl, shouldLoad := c.startRefresh(key, isManual, nowNano, again)
 		if shouldLoad {
 			owned = append(owned, cl)
-			if rk.old != nil {
+			if cl.base != nil {
 				if toReloadCalls == nil {
-					toReloadCalls = make(map[K]*call[K, V], len(rks)-i)
+					toReloadCalls = make(map[K]*call[K, V], len(keys)-i)
 				}
-				toReloadCalls[rk.key] = cl
+				toReloadCalls[key] = cl
 			} else {
 				if toLoadCalls == nil {
-					toLoadCalls = make(map[K]*call[K, V], len(rks)-i)
+					toLoadCalls = make(map[K]*call[K, V], len(keys)-i)
 				}
-				toLoadCalls[rk.key] = cl
+				toLoadCalls[key] = cl
 			}
 		} else if isManual {
 			if foundCalls == nil {
-				foundCalls = make([]*call[K, V], 0, len(rks)-i)
+				foundCalls = make([]*call[K, V], 0, len(keys)-i)
 			}
 			foundCalls = append(foundCalls, cl)
 		}
 	}
+	registered = true
 	if len(owned) == 0 {
 		// Every key is loading or refreshing already: nothing to submit, see refreshKey.
 		if isManual {
@@ -1069,57 +1230,69 @@ func (c *cache[K, V]) bulkRefreshKeys(
 
 	c.singleflight.submitRefresh(owned, func() {
 		// Deferred, so that a bulk loader that calls runtime.Goexit, like one that panics, does not
-		// skip the reload or the results. Deferred calls run in reverse order: the results are
-		// deferred first, so that they are sent after the load and the reload.
+		// skip the results. They are sent after the load and the reload, which bulkRefreshTask
+		// runs in a defer of its own.
 		if isManual {
 			defer func() {
-				results := make([]RefreshResult[K, V], 0, len(rks))
+				results := make([]RefreshResult[K, V], 0, len(keys))
 				for _, cl := range owned {
 					results = append(results, cl.refreshResult())
 				}
 				sendAfterJoined(ch, results, foundCalls)
 			}()
 		}
-		if len(toReloadCalls) > 0 {
-			defer func() {
-				reload := func(ctx context.Context, keys []K) (map[K]V, error) {
-					oldValues := make([]V, 0, len(keys))
-					for _, k := range keys {
-						// read when the reload starts, as for a single refresh: a write that changed
-						// it since the request has cancelled the refresh
-						oldValues = append(oldValues, toReloadCalls[k].base.Value())
-					}
-					return bulkLoader.BulkReload(ctx, keys, oldValues)
-				}
-
-				reloadErr := c.wrapRefresh(func() error {
-					return c.singleflight.doBulkCall(ctx, toReloadCalls, reload)
-				})
-				if reloadErr != nil {
-					c.logger.Error(ctx, "BulkReload returned an error", reloadErr)
-				}
-			}()
-		}
-
-		if len(toLoadCalls) > 0 {
-			loadErr := c.wrapRefresh(func() error {
-				// the loader is called in a closure, see doCall
-				return c.singleflight.doBulkCall(ctx, toLoadCalls, func(ctx context.Context, keys []K) (map[K]V, error) {
-					return bulkLoader.BulkLoad(ctx, keys)
-				})
-			})
-			if loadErr != nil {
-				c.logger.Error(ctx, "BulkLoad returned an error", loadErr)
-			}
-		}
+		c.bulkRefreshTask(ctx, bulkLoader, toLoadCalls, toReloadCalls)
 	})
 
 	return ch
 }
 
+// bulkRefreshTask runs the refreshes in toLoadCalls and toReloadCalls, which the caller
+// registered, with bulkLoader, and logs their errors.
+func (c *cache[K, V]) bulkRefreshTask(
+	ctx context.Context,
+	bulkLoader BulkLoader[K, V],
+	toLoadCalls, toReloadCalls map[K]*call[K, V],
+) {
+	// Deferred, so that a bulk loader that calls runtime.Goexit, like one that panics, does not
+	// skip the reload.
+	if len(toReloadCalls) > 0 {
+		defer func() {
+			reload := func(ctx context.Context, keys []K) (map[K]V, error) {
+				oldValues := make([]V, 0, len(keys))
+				for _, k := range keys {
+					// read when the reload starts, as for a single refresh: a write that changed
+					// it since the request has cancelled the refresh
+					oldValues = append(oldValues, c.nodeManager.Value(toReloadCalls[k].base))
+				}
+				return bulkLoader.BulkReload(ctx, keys, oldValues)
+			}
+
+			reloadErr := c.wrapRefresh(func() error {
+				return c.singleflight.doBulkCall(ctx, toReloadCalls, reload)
+			})
+			if reloadErr != nil {
+				c.logger.Error(ctx, "BulkReload returned an error", reloadErr)
+			}
+		}()
+	}
+
+	if len(toLoadCalls) > 0 {
+		loadErr := c.wrapRefresh(func() error {
+			// the loader is called in a closure, see doCall
+			return c.singleflight.doBulkCall(ctx, toLoadCalls, func(ctx context.Context, keys []K) (map[K]V, error) {
+				return bulkLoader.BulkLoad(ctx, keys)
+			})
+		})
+		if loadErr != nil {
+			c.logger.Error(ctx, "BulkLoad returned an error", loadErr)
+		}
+	}
+}
+
 // sendAfterJoined sends results to ch with the results of joined, calls that other loads or
-// refreshes own, appended once they have finished. They are waited for in a goroutine of its
-// own, not in an executor task, for the reason given in refreshKey.
+// refreshes own, appended once they have finished (see joinedResult). They are waited for in a
+// goroutine of its own, not in an executor task, for the reason given in refreshKey.
 func sendAfterJoined[K comparable, V any](ch chan<- []RefreshResult[K, V], results []RefreshResult[K, V], joined []*call[K, V]) {
 	if len(joined) == 0 {
 		ch <- results
@@ -1127,11 +1300,22 @@ func sendAfterJoined[K comparable, V any](ch chan<- []RefreshResult[K, V], resul
 	}
 	go func() {
 		for _, cl := range joined {
-			cl.wait()
-			results = append(results, cl.refreshResult())
+			results = append(results, joinedResult(cl))
 		}
 		ch <- results
 	}()
+}
+
+// joinedResult waits for cl, a call that a manual refresh joined, and returns the result the
+// refresh reports: cl's, or that of the refresh registered in its place if cl is a load that
+// failed for its owner's context (see loadAgain).
+func joinedResult[K comparable, V any](cl *call[K, V]) RefreshResult[K, V] {
+	cl.wait()
+	if a := cl.again; a != nil && a.successor != nil {
+		a.successor.wait()
+		return a.successor.refreshResult()
+	}
+	return cl.refreshResult()
 }
 
 // BulkGet returns the value associated with key in this cache, obtaining that value from loader if necessary.
@@ -1151,13 +1335,17 @@ func sendAfterJoined[K comparable, V any](ch chan<- []RefreshResult[K, V], resul
 // for an RPC may wait for a similar call that requests a long timeout, or a call by an
 // unprivileged user may return a resource accessible only to a privileged user making a similar call.
 func (c *cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoader[K, V]) (map[K]V, error) {
+	// Reject the whole request before recording hits or scheduling refreshes.
+	for _, key := range keys {
+		checkKey(key)
+	}
 	c.singleflight.init()
 
 	nowNano := c.clock.NowNano()
 	result := make(map[K]V, len(keys))
 	var (
 		misses    map[K]*call[K, V]
-		toRefresh []refreshableKey[K, V]
+		toRefresh []K
 	)
 	for _, key := range keys {
 		if _, found := result[key]; found {
@@ -1167,21 +1355,18 @@ func (c *cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoad
 			continue
 		}
 
-		n := c.getNode(key, nowNano)
+		n, value := c.getNode(key, nowNano)
 		if n != nil {
 			// a node that is being removed is not refreshed, see Get
 			if !n.IsFresh(nowNano) && n.IsAlive() {
 				if toRefresh == nil {
-					toRefresh = make([]refreshableKey[K, V], 0, len(keys)-len(result))
+					toRefresh = make([]K, 0, len(keys)-len(result))
 				}
 
-				toRefresh = append(toRefresh, refreshableKey[K, V]{
-					key: key,
-					old: n,
-				})
+				toRefresh = append(toRefresh, key)
 			}
 
-			result[key] = n.Value()
+			result[key] = value
 			continue
 		}
 
@@ -1195,6 +1380,10 @@ func (c *cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoad
 
 	var errsFromCalls []error
 	for len(misses) > 0 {
+		// as in Get
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		var err error
 		misses, errsFromCalls, err = c.bulkLoadOrJoin(ctx, misses, bulkLoader, result, errsFromCalls)
 		if err != nil {
@@ -1223,10 +1412,30 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 	errsFromCalls []error,
 ) (map[K]*call[K, V], []error, error) {
 	nowNano := c.clock.NowNano()
-	var toLoadCalls map[K]*call[K, V]
+	var (
+		toLoadCalls map[K]*call[K, V]
+		registered  bool
+	)
+	// readForAdoption reads the clock under the key's bucket lock when expiration is enabled.
+	// If it panics or calls runtime.Goexit for a key, the calls registered for earlier keys are
+	// finished here, as in bulkRefreshKeys: left registered, they would block every later load of
+	// their keys.
+	defer func() {
+		if registered || len(toLoadCalls) == 0 {
+			return
+		}
+		r := recover()
+		panicErr := abandonmentError(r)
+		for _, cl := range toLoadCalls {
+			c.singleflight.abandonCall(cl, panicErr)
+		}
+		if r != nil {
+			panic(r)
+		}
+	}()
 	i := 0
 	for key := range misses {
-		cl, shouldLoad := c.singleflight.startLoad(key)
+		cl, shouldLoad := c.singleflight.startLoad(key, nowNano)
 		if shouldLoad {
 			// Winning the call slot means that a value written before is visible, see Get.
 			if c.getNodeQuietly(key, nowNano) != nil {
@@ -1246,6 +1455,7 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 		misses[key] = cl
 		i++
 	}
+	registered = true
 
 	var loadErr error
 	if len(toLoadCalls) > 0 {
@@ -1279,7 +1489,11 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 			retry[key] = nil
 			continue
 		}
-		if _, own := toLoadCalls[key]; !own && c.withExpiration && cl.expiredBefore(nowNano) {
+		// doBulkCall adds a fake call to toLoadCalls for each key the loader returned unasked, so
+		// a key this call joined may be there as well: it is its own only if the call it waited
+		// for is the one it registered.
+		own := toLoadCalls[key] == cl
+		if !own && c.withExpiration && cl.expiredBefore(nowNano) {
 			// a value that expired before this load, see loadOrJoin
 			if retry == nil {
 				retry = make(map[K]*call[K, V], len(misses)-i+1)
@@ -1291,7 +1505,7 @@ func (c *cache[K, V]) bulkLoadOrJoin(
 			result[key] = cl.Value()
 			continue
 		}
-		if _, ok := toLoadCalls[key]; ok || cl.isNotFound {
+		if own || cl.isNotFound {
 			continue
 		}
 		if cl.failedForOwner() && ctx.Err() == nil {
@@ -1328,7 +1542,7 @@ func (c *cache[K, V]) wrapLoad(fn func() error) (err error) {
 	err = fn()
 	completed = true
 
-	var pe *panicError
+	var pe *xruntime.PanicError
 	if errors.As(err, &pe) {
 		panic(pe)
 	}
@@ -1343,11 +1557,11 @@ func (c *cache[K, V]) wrapLoad(fn func() error) (err error) {
 func (c *cache[K, V]) wrapRefresh(fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			if pe, ok := r.(*panicError); ok {
+			if pe, ok := r.(*xruntime.PanicError); ok {
 				err = pe
 				return
 			}
-			err = newPanicError(r)
+			err = xruntime.NewPanicError(r)
 		}
 	}()
 	return c.wrapLoad(fn)
@@ -1357,8 +1571,8 @@ func (c *cache[K, V]) wrapRefresh(fn func() error) (err error) {
 // previous value (if any) will continue to be returned by any Get unless it is evicted.
 // If the new value is loaded successfully, it will replace the previous value in the cache;
 // If refreshing returned an error, the previous value will remain, and the error will be logged
-// using Logger and swallowed, except for [ErrNotFound], which removes the entry. If another goroutine is currently
-// loading the value for key, then this method does not perform an additional load.
+// using Logger and swallowed, except for [ErrNotFound], which removes the entry. If a load or refresh of the
+// key that started from its current state is in flight, this method joins it instead of loading again.
 // If the key is written, invalidated or expires after the refresh was requested, the loaded
 // value is discarded and the cache keeps the newer state.
 //
@@ -1377,15 +1591,10 @@ func (c *cache[K, V]) Refresh(ctx context.Context, key K, loader Loader[K, V]) <
 		return nil
 	}
 
+	checkKey(key)
 	c.singleflight.init()
 
-	nowNano := c.clock.NowNano()
-	n := c.getNodeQuietly(key, nowNano)
-
-	return c.refreshKey(ctx, refreshableKey[K, V]{
-		key: key,
-		old: n,
-	}, loader, true)
+	return c.refreshKey(ctx, key, loader, true)
 }
 
 // BulkRefresh loads a new value for each key, asynchronously. While the new value is loading the
@@ -1393,8 +1602,8 @@ func (c *cache[K, V]) Refresh(ctx context.Context, key K, loader Loader[K, V]) <
 // If the new value is loaded successfully, it will replace the previous value in the cache;
 // If refreshing returned an error, the previous values will remain, and the error will be logged
 // using Logger and swallowed, an [ErrNotFound] for the whole bulk included. A key that the
-// [BulkLoader] leaves out of its result is not found, and its entry is removed. If another goroutine is currently
-// loading the value for key, then this method does not perform an additional load.
+// [BulkLoader] leaves out of its result is not found, and its entry is removed. If a load or refresh of the
+// key that started from its current state is in flight, this method joins it instead of loading again.
 // If the key is written, invalidated or expires after the refresh was requested, the loaded
 // value is discarded and the cache keeps the newer state.
 //
@@ -1415,18 +1624,13 @@ func (c *cache[K, V]) BulkRefresh(ctx context.Context, keys []K, bulkLoader Bulk
 	c.singleflight.init()
 
 	uniq := make(map[K]struct{}, len(keys))
+	toRefresh := make([]K, 0, len(keys))
 	for _, k := range keys {
-		uniq[k] = struct{}{}
-	}
-
-	nowNano := c.clock.NowNano()
-	toRefresh := make([]refreshableKey[K, V], 0, len(uniq))
-	for key := range uniq {
-		n := c.getNodeQuietly(key, nowNano)
-		toRefresh = append(toRefresh, refreshableKey[K, V]{
-			key: key,
-			old: n,
-		})
+		checkKey(k)
+		if _, ok := uniq[k]; !ok {
+			uniq[k] = struct{}{}
+			toRefresh = append(toRefresh, k)
+		}
 	}
 
 	return c.bulkRefreshKeys(ctx, toRefresh, bulkLoader, true)
@@ -1478,17 +1682,18 @@ func (r nodeRemoval) cause() DeletionCause {
 // stats if it is an eviction (countEviction), and returns the cause reported to the synchronous
 // listener. kept reports that n stays, as described by removal.
 func (c *cache[K, V]) deleteNodeFromMap(
-	n node.Node[K, V],
+	n node.Node,
 	nowNano int64,
 	removal nodeRemoval,
-) (deleted node.Node[K, V], deletedCause DeletionCause, kept bool) {
-	c.hashmap.Compute(n.Key(), func(current node.Node[K, V]) node.Node[K, V] {
+) (deleted node.Node, deletedCause DeletionCause, kept bool) {
+	c.hashmap.Compute(c.nodeManager.Key(n), func(current node.Node) node.Node {
 		// n is not nil, so a current n is in the table
 		isCurrent := n == current
 		if isCurrent {
 			switch {
 			case removal == removeExpired && !current.HasExpired(nowNano):
-				// updated in place, extending its lifetime, after it was found expired
+				// after the wheel found it expired, a write, read or SetExpiresAfter that
+				// saw it live moved its deadline later
 				kept = true
 				return current
 			case removal == removeForSize && c.isWeighted && current.Weight() == 0 &&
@@ -1501,7 +1706,7 @@ func (c *cache[K, V]) deleteNodeFromMap(
 			}
 		}
 		if removal == removeInvalidated {
-			c.singleflight.invalidate(n.Key())
+			c.singleflight.invalidate(c.nodeManager.Key(n))
 		} else if isCurrent {
 			// An eviction must not cancel an in-flight load: it was most likely started
 			// because this very node has expired, and dropping it would make the loaded
@@ -1509,15 +1714,14 @@ func (c *cache[K, V]) deleteNodeFromMap(
 			// that has already committed it, is dropped, and only if n is still the key's node:
 			// the policy may evict a node that was already replaced, and the call then belongs
 			// to the value that replaced it.
-			c.singleflight.deleteOnRemoval(n.Key())
+			c.singleflight.deleteOnRemoval(c.nodeManager.Key(n))
 		}
 		if !isCurrent {
 			return current
 		}
 		deleted = current
-		deletedCause = getCause(deleted, nowNano, removal.cause())
-		c.makeRetired(deleted)
-		c.notifyAtomicDeletion(deleted.Key(), deleted.Value(), deletedCause)
+		deletedCause = removalCause(!deleted.HasExpired(nowNano), removal.cause())
+		c.retire(deleted, c.nodeManager.Value(deleted), deletedCause)
 		return nil
 	})
 	if deleted != nil {
@@ -1527,14 +1731,14 @@ func (c *cache[K, V]) deleteNodeFromMap(
 	return deleted, deletedCause, kept
 }
 
-func (c *cache[K, V]) deleteNode(n node.Node[K, V], nowNano int64) bool {
+func (c *cache[K, V]) deleteNode(n node.Node, nowNano int64) bool {
 	deleted, cause, _ := c.deleteNodeFromMap(n, nowNano, removeInvalidated)
 	c.afterDelete(deleted, cause, true, false)
 	return deleted != nil
 }
 
 // afterDelete takes the cause that the synchronous listener was given under the lock.
-func (c *cache[K, V]) afterDelete(deleted node.Node[K, V], cause DeletionCause, alreadyLocked, onExecutor bool) {
+func (c *cache[K, V]) afterDelete(deleted node.Node, cause DeletionCause, alreadyLocked, onExecutor bool) {
 	if deleted == nil {
 		return
 	}
@@ -1543,16 +1747,25 @@ func (c *cache[K, V]) afterDelete(deleted node.Node[K, V], cause DeletionCause, 
 	if c.withMaintenance {
 		defer c.afterDeletePolicies(deleted, alreadyLocked)
 	}
-	c.notifyDeletionFrom(onExecutor, deleted.Key(), deleted.Value(), cause)
+	c.notifyDeletionFrom(onExecutor, c.nodeManager.Key(deleted), c.nodeManager.Value(deleted), cause)
 }
 
 // afterDeletePolicies hands a removal to the policies.
-func (c *cache[K, V]) afterDeletePolicies(deleted node.Node[K, V], alreadyLocked bool) {
-	t := newTask(deleted, nil, deleteReason)
+func (c *cache[K, V]) afterDeletePolicies(deleted node.Node, alreadyLocked bool) {
 	if alreadyLocked {
-		c.runTask(t)
-	} else {
-		c.afterWriteTask(t)
+		c.removeFromPolicies(deleted)
+		return
+	}
+	c.afterWriteTask(newTask(deleted, nil, deleteReason))
+}
+
+// removeFromPolicies runs under evictionMutex, either directly in InvalidateAll or on task replay.
+func (c *cache[K, V]) removeFromPolicies(n node.Node) {
+	if c.withExpiration {
+		c.timerWheel.Unschedule(n)
+	}
+	if c.withEviction {
+		c.evictionPolicy.makeDead(n)
 	}
 }
 
@@ -1560,10 +1773,24 @@ func (c *cache[K, V]) afterDeletePolicies(deleted node.Node[K, V], alreadyLocked
 // listeners are given is an eviction, so that the two never disagree. It is called once the
 // bucket lock is released, and before the OnDeletion listener is notified, so that the listener
 // sees the eviction it is told about. weight is the removed entry's weight, read when it was
-// removed; causeUnknown means that nothing was removed.
+// removed; causeUnknown means that nothing was removed. A recorder that implements
+// stats.EvictionCauseRecorder is also given the cause; every path that removes an entry comes
+// here, so the counts by cause add up to RecordEviction's.
 func (c *cache[K, V]) countEviction(cause DeletionCause, weight uint32) {
-	if cause != causeUnknown && cause.IsEviction() {
-		c.stats.RecordEviction(weight)
+	if cause == causeUnknown || !cause.IsEviction() {
+		return
+	}
+	c.stats.RecordEviction(weight)
+	if c.statsByCause == nil {
+		return
+	}
+	// A cause added later is counted by RecordEviction alone rather than as another cause.
+	switch cause {
+	case CauseOverflow:
+		c.statsByCause.RecordOverflow(weight)
+	case CauseExpiration:
+		c.statsByCause.RecordExpiration(weight)
+	default:
 	}
 }
 
@@ -1604,8 +1831,10 @@ func (c *cache[K, V]) notifyAtomicDeletion(key K, value V, cause DeletionCause) 
 	}
 
 	// The listener runs under the hash table's bucket lock, before the change is visible: an update
-	// in place calls it before the new value is set, and a replacement or removal before the table
-	// is changed. A panic is logged so that the change completes.
+	// in place calls it before the new value is set, and a replacement or removal before the node
+	// is retired (see retire) and the table is changed. A panic is logged so that the change
+	// completes. A runtime.Goexit cannot be stopped: the node stays alive and in the table, and the
+	// key's calls that the change cancelled before the listener stay cancelled.
 	defer recoverCallback(c.logger, "OnAtomicDeletion panicked")
 	c.onAtomicDeletion(DeletionEvent[K, V]{
 		Key:   key,
@@ -1618,47 +1847,92 @@ func (c *cache[K, V]) notifyAtomicDeletion(key K, value V, cause DeletionCause) 
 // between the ticks; then the goroutine returns at the next tick. It gets the channels, not the
 // cache, because it must not keep the cache reachable: a callback that the cache holds may hold
 // the cache itself, and then it would never be collected. It returns when stop is closed, and
-// closes done then.
-func periodicCleanUp[K comparable, V any](wc weak.Pointer[cache[K, V]], stop, done chan struct{}) {
-	defer close(done)
+// closes done then. On every return it stops the ticks, if the clock can stop them.
+//
+// A clean-up runs user code (the listeners, the clock, the recorder and the executor), which may
+// call runtime.Goexit. That ends the goroutine, and the loop goes on in a new one with the same
+// ticks: the cache keeps its periodic clean-ups, and done is closed once. The ticks are nil only
+// in the first goroutine, and a Goexit in Clock.Tick ends the periodic clean-ups, as a panic of
+// Tick does: a new goroutine would call Tick again, and exit again.
+func periodicCleanUp[K comparable, V any](
+	wc weak.Pointer[cache[K, V]],
+	tick <-chan time.Time,
+	stopTick func(),
+	stop, done chan struct{},
+) {
+	returned := false
+	defer func() {
+		if !returned && tick != nil {
+			go periodicCleanUp(wc, tick, stopTick, stop, done)
+			return
+		}
+		if stopTick != nil {
+			stopTick()
+		}
+		close(done)
+	}()
 
-	c := wc.Value()
-	if c == nil {
-		return
-	}
-	tick := c.tick()
 	if tick == nil {
-		// Without ticks, nothing would tell the goroutine that the cache is gone.
-		return
+		c := wc.Value()
+		if c == nil {
+			return
+		}
+		tick, stopTick = c.tick()
+		if tick == nil {
+			// Without ticks, nothing would tell the goroutine that the cache is gone.
+			return
+		}
 	}
 	for {
 		select {
 		case <-stop:
+			returned = true
 			return
-		case <-tick:
-			c := wc.Value()
-			if c == nil {
+		case _, ok := <-tick:
+			if !ok {
+				// A closed channel is always ready: the loop would spin and keep the cache
+				// reachable. It means no more ticks, as a nil one does.
+				returned = true
 				return
 			}
-			c.CleanUp()
+			c := wc.Value()
+			if c == nil {
+				returned = true
+				return
+			}
+			c.cleanUpOnTick()
 			c.clock.ProcessTick()
 		}
 	}
 }
 
+// cleanUpOnTick does not wait while evictionMutex is held: waiting would make StopAllGoroutines,
+// called by the holder, wait for its own caller. It marks a drain required instead, as a write
+// does, so that the holder runs one when it releases the lock (on the default executor; see
+// rescheduleCleanUpIfIncomplete), with the time of the tick or later. A pass that holds the lock
+// may have read the time before the tick, and there may be no other tick or write to come.
+func (c *cache[K, V]) cleanUpOnTick() {
+	if !c.evictionMutex.TryLock() {
+		c.scheduleAfterWrite()
+		return
+	}
+	c.maintenanceAndUnlock(nil)
+	c.rescheduleCleanUpIfIncomplete()
+}
+
 // tick returns the clock's ticks for the periodic clean-up. The clock is user code, and that
 // goroutine is the cache's own: if Tick panics, the panic is logged, nil is returned, and the cache
-// does without periodic clean-ups.
-func (c *cache[K, V]) tick() <-chan time.Time {
+// does without periodic clean-ups. So does it if Tick calls runtime.Goexit (see periodicCleanUp).
+func (c *cache[K, V]) tick() (tick <-chan time.Time, stopTick func()) {
 	defer recoverCallback(c.logger, "Clock.Tick panicked")
-	return c.clock.Tick(time.Second)
+	return c.clock.Ticker(time.Second)
 }
 
 // evictNode removes n, which the eviction policy chose to evict for size, and reports whether n
 // leaves the policy, which then unlinks it. The policy has no clock, so the time of the
 // maintenance pass is used: an entry that has expired, but that the timer wheel has not reached
 // yet, is reported as expired, as every other path reports it.
-func (c *cache[K, V]) evictNode(n node.Node[K, V]) bool {
+func (c *cache[K, V]) evictNode(n node.Node) bool {
 	return c.removeNode(n, c.maintenanceNanos, removeForSize)
 }
 
@@ -1666,7 +1940,7 @@ func (c *cache[K, V]) evictNode(n node.Node[K, V]) bool {
 // reports whether it removed the node. The wheel reads that time before the hash table's lock is
 // taken, and a writer can update the node in place in between, extending its lifetime. Such a
 // node stays in the cache, and the wheel schedules it again.
-func (c *cache[K, V]) expireNode(n node.Node[K, V], nowNanos int64) bool {
+func (c *cache[K, V]) expireNode(n node.Node, nowNanos int64) bool {
 	if !c.removeNode(n, nowNanos, removeExpired) {
 		return false
 	}
@@ -1679,17 +1953,32 @@ func (c *cache[K, V]) expireNode(n node.Node[K, V], nowNanos int64) bool {
 // that did it).
 // It returns false if n is kept, as described by removal. The caller unlinks n from the eviction
 // policy.
-func (c *cache[K, V]) removeNode(n node.Node[K, V], nowNanos int64, removal nodeRemoval) bool {
+func (c *cache[K, V]) removeNode(n node.Node, nowNanos int64, removal nodeRemoval) bool {
+	// Once n has left the table, user code may call runtime.Goexit: the stats recorder, which
+	// counts the removal, OnDeletion, or the executor OnDeletion is submitted to. Then the caller never
+	// unlinks n, and its walk does not resume, so n is unlinked here. After a Goexit in
+	// OnAtomicDeletion, n is still alive and in the table (see retire), and it stays linked.
+	finished := false
+	defer func() {
+		if !finished && n.IsRetired() {
+			if c.withExpiration {
+				c.timerWheel.Unschedule(n)
+			}
+			c.makeDead(n)
+		}
+	}()
 	deleted, cause, kept := c.deleteNodeFromMap(n, nowNanos, removal)
 	if kept {
+		finished = true
 		return false
 	}
 	if c.withExpiration {
 		c.timerWheel.Unschedule(n)
 	}
 	if deleted != nil {
-		c.notifyDeletionFrom(false, n.Key(), n.Value(), cause)
+		c.notifyDeletionFrom(false, c.nodeManager.Key(n), c.nodeManager.Value(n), cause)
 	}
+	finished = true
 	return true
 }
 
@@ -1700,16 +1989,16 @@ func (c *cache[K, V]) removeNode(n node.Node[K, V], nowNanos int64, removal node
 // releasing its lock, and in a bounded cache the node that replaced it is not in the policy until
 // its task runs. Each key is reported once: Range copies a bucket with all of its keys at once, and
 // a replacing node is not linked into the policy while it is walked under evictionMutex.
-func (c *cache[K, V]) current(n node.Node[K, V]) node.Node[K, V] {
+func (c *cache[K, V]) current(n node.Node) node.Node {
 	if n.IsAlive() {
 		return n
 	}
-	return c.hashmap.Get(n.Key())
+	return c.hashmap.Get(c.nodeManager.Key(n))
 }
 
-func (c *cache[K, V]) nodes() iter.Seq[node.Node[K, V]] {
-	return func(yield func(node.Node[K, V]) bool) {
-		c.hashmap.Range(func(n node.Node[K, V]) bool {
+func (c *cache[K, V]) nodes() iter.Seq[node.Node] {
+	return func(yield func(node.Node) bool) {
+		c.hashmap.Range(func(n node.Node) bool {
 			nowNano := c.clock.NowNano()
 			if n = c.current(n); n == nil || n.HasExpired(nowNano) {
 				c.scheduleDrainBuffers()
@@ -1739,7 +2028,7 @@ func (c *cache[K, V]) entries() iter.Seq[Entry[K, V]] {
 func (c *cache[K, V]) All() iter.Seq2[K, V] {
 	return func(yield func(K, V) bool) {
 		for n := range c.nodes() {
-			if !yield(n.Key(), n.Value()) {
+			if !yield(c.nodeManager.Key(n), c.nodeManager.Value(n)) {
 				return
 			}
 		}
@@ -1755,7 +2044,7 @@ func (c *cache[K, V]) All() iter.Seq2[K, V] {
 func (c *cache[K, V]) Keys() iter.Seq[K] {
 	return func(yield func(K) bool) {
 		for n := range c.nodes() {
-			if !yield(n.Key()) {
+			if !yield(c.nodeManager.Key(n)) {
 				return
 			}
 		}
@@ -1771,7 +2060,7 @@ func (c *cache[K, V]) Keys() iter.Seq[K] {
 func (c *cache[K, V]) Values() iter.Seq[V] {
 	return func(yield func(V) bool) {
 		for n := range c.nodes() {
-			if !yield(n.Value()) {
+			if !yield(c.nodeManager.Value(n)) {
 				return
 			}
 		}
@@ -1782,23 +2071,25 @@ func (c *cache[K, V]) Values() iter.Seq[V] {
 // that is being loaded (or reloaded) and is otherwise not present.
 func (c *cache[K, V]) InvalidateAll() {
 	nodes := c.invalidateAllLocked()
+	// Writers that ran while the lock was held could not take it, and left a drain required.
+	c.rescheduleCleanUpIfIncomplete()
 
 	for _, n := range nodes {
-		c.Invalidate(n.Key())
+		c.Invalidate(c.nodeManager.Key(n))
 	}
 }
 
 // invalidateAllLocked discards entries under evictionMutex while the write buffer has room, and
 // returns the rest to be invalidated one by one, together with the keys whose node was replaced
 // after the snapshot.
-func (c *cache[K, V]) invalidateAllLocked() []node.Node[K, V] {
+func (c *cache[K, V]) invalidateAllLocked() []node.Node {
 	c.evictionMutex.Lock()
 	defer c.evictionMutex.Unlock()
 
 	if c.withMaintenance {
 		// the replayed writes can evict
 		c.readMaintenanceTime()
-		c.readBuffer.DrainTo(func(n node.Node[K, V]) {})
+		c.readBuffer.DrainTo(func(n node.Node) {})
 		for {
 			t := c.writeBuffer.TryPop()
 			if t == nil {
@@ -1808,18 +2099,18 @@ func (c *cache[K, V]) invalidateAllLocked() []node.Node[K, V] {
 		}
 	}
 	// Discard all entries, falling back to one-by-one to avoid excessive lock hold times
-	nodes := make([]node.Node[K, V], 0, c.EstimatedSize())
+	nodes := make([]node.Node, 0, c.EstimatedSize())
 	threshold := uint64(maxWriteBufferSize / 2)
-	c.hashmap.Range(func(n node.Node[K, V]) bool {
+	c.hashmap.Range(func(n node.Node) bool {
 		nodes = append(nodes, n)
 		return true
 	})
 	nowNano := c.clock.NowNano()
-	var replaced []node.Node[K, V]
+	var replaced []node.Node
 	for len(nodes) > 0 && c.writeBuffer.Size() < threshold {
 		n := nodes[len(nodes)-1]
 		nodes = nodes[:len(nodes)-1]
-		if !c.deleteNode(n, nowNano) && c.hashmap.Get(n.Key()) != nil {
+		if !c.deleteNode(n, nowNano) && c.hashmap.Get(c.nodeManager.Key(n)) != nil {
 			// The key's node was replaced after the snapshot, e.g. by a reload that completed in
 			// the meantime. The new node's insertion may still be in the write buffer, so it is
 			// not removed here under the lock: the key is invalidated with the rest.
@@ -1854,20 +2145,27 @@ func (c *cache[K, V]) skipReadBuffer() bool {
 		(!c.withExpiration && c.withEviction && c.evictionPolicy.sketch.isNotInitialized())
 }
 
-func (c *cache[K, V]) afterWriteTask(t *task[K, V]) {
+func (c *cache[K, V]) afterWriteTask(t *task) {
+	// In scenarios where the writing goroutines cannot make progress then they attempt to provide
+	// assistance by performing the eviction work directly. This can resolve cases where the
+	// maintenance task is scheduled but not running. Deferred, so that t is not lost when the
+	// executor, or maintenance run by a synchronous one, calls runtime.Goexit while the buffer is
+	// full.
+	pushed := false
+	defer func() {
+		if !pushed {
+			c.performCleanUp(t)
+		}
+	}()
 	for i := 0; i < writeBufferRetries; i++ {
 		if c.writeBuffer.TryPush(t) {
+			pushed = true
 			c.scheduleAfterWrite()
 			return
 		}
 		c.scheduleDrainBuffers()
 		runtime.Gosched()
 	}
-
-	// In scenarios where the writing goroutines cannot make progress then they attempt to provide
-	// assistance by performing the eviction work directly. This can resolve cases where the
-	// maintenance task is scheduled but not running.
-	c.performCleanUp(t)
 }
 
 func (c *cache[K, V]) scheduleAfterWrite() {
@@ -1923,7 +2221,7 @@ func (c *cache[K, V]) scheduleDrainBuffers() {
 				c.evictionMutex.Unlock()
 			}
 			if r != nil {
-				c.logger.Error(context.Background(), "Maintenance panicked", newPanicError(r))
+				c.logger.Error(context.Background(), "Maintenance panicked", xruntime.NewPanicError(r))
 			}
 		}()
 		c.executor(c.drainBuffersFunc)
@@ -1948,7 +2246,7 @@ func (c *cache[K, V]) drainBuffers() {
 	}
 }
 
-func (c *cache[K, V]) performCleanUp(t *task[K, V]) {
+func (c *cache[K, V]) performCleanUp(t *task) {
 	c.evictionMutex.Lock()
 	c.maintenanceAndUnlock(t)
 	c.rescheduleCleanUpIfIncomplete()
@@ -1956,7 +2254,7 @@ func (c *cache[K, V]) performCleanUp(t *task[K, V]) {
 
 // maintenanceAndUnlock runs maintenance with evictionMutex held by the caller and releases it,
 // also when maintenance panics, so that a panic does not stop maintenance and every writer.
-func (c *cache[K, V]) maintenanceAndUnlock(t *task[K, V]) {
+func (c *cache[K, V]) maintenanceAndUnlock(t *task) {
 	defer c.evictionMutex.Unlock()
 	c.maintenance(t)
 }
@@ -1968,26 +2266,38 @@ func (c *cache[K, V]) rescheduleCleanUpIfIncomplete() {
 
 	// An immediate scheduling cannot be performed on a custom executor because it may use a
 	// caller-runs policy. This could cause the caller's penalty to exceed the amortized threshold,
-	// e.g. repeated concurrent writes could result in a retry loop.
+	// e.g. repeated concurrent writes could result in a retry loop. The drain then waits for the
+	// next read, write or periodic clean-up (see Options.Executor).
 	if c.hasDefaultExecutor {
 		c.scheduleDrainBuffers()
 		return
 	}
 }
 
-func (c *cache[K, V]) maintenance(t *task[K, V]) {
-	c.drainStatus.Store(processingToIdle)
-	c.readMaintenanceTime()
+func (c *cache[K, V]) maintenance(t *task) {
 	completed := false
+	// The writer's task t is not in the write buffer, so the pass runs it even if replaying the
+	// buffer stops it: a task that reports an eviction may run an OnDeletion, or hand it to an
+	// executor, that panics or calls runtime.Goexit. The order of the tasks does not matter to
+	// the policies. A task that was started is not run again.
+	ranTask := t == nil
 	defer func() {
 		if !completed {
-			// interrupted by a panic: the buffers may still hold work
+			// Interrupted by a panic or runtime.Goexit, also of the clock: the buffers may still
+			// hold work. The status is stored first, since the writer's task may run user code
+			// that exits again.
 			c.drainStatus.Store(required)
+			if !ranTask {
+				c.runTask(t)
+			}
 		}
 	}()
+	c.drainStatus.Store(processingToIdle)
+	c.readMaintenanceTime()
 
 	c.drainReadBuffer()
 	c.drainWriteBuffer()
+	ranTask = true
 	c.runTask(t)
 	c.expireNodes()
 	c.evictNodes()
@@ -2035,12 +2345,12 @@ func (c *cache[K, V]) drainWriteBuffer() {
 	c.drainStatus.Store(processingToRequired)
 }
 
-func (c *cache[K, V]) runTask(t *task[K, V]) {
+func (c *cache[K, V]) runTask(t *task) {
 	if t == nil {
 		return
 	}
 
-	n := t.node()
+	n := c.nodeManager.FromPointer(t.n)
 	switch t.writeReason {
 	case addReason:
 		if c.withExpiration {
@@ -2050,7 +2360,7 @@ func (c *cache[K, V]) runTask(t *task[K, V]) {
 			c.evictionPolicy.add(n)
 		}
 	case updateReason:
-		old := t.oldNode()
+		old := c.nodeManager.FromPointer(t.old)
 		if c.withExpiration {
 			c.timerWheel.Unschedule(old)
 			c.timerWheel.Schedule(n)
@@ -2060,30 +2370,21 @@ func (c *cache[K, V]) runTask(t *task[K, V]) {
 		}
 	case reconcileReason:
 		// A weight or an expiration time changed in place. Both are brought in line with the
-		// node's current state, so replaying it late or out of order is harmless. A reload of an
-		// expired entry rides on the task as well and is observed once, as the access it replaces.
+		// node's current state, so replaying it late or out of order is harmless.
 		if c.withEviction {
 			c.evictionPolicy.reweigh(n)
-			if t.access == accessReload {
-				c.evictionPolicy.reload(n)
-			}
 		}
 		if c.withExpiration {
 			c.timerWheel.Schedule(n)
 		}
 	case deleteReason:
-		if c.withExpiration {
-			c.timerWheel.Unschedule(n)
-		}
-		if c.withEviction {
-			c.evictionPolicy.makeDead(n)
-		}
+		c.removeFromPolicies(n)
 	default:
 		panic(fmt.Sprintf("Invalid task type: %d", t.writeReason))
 	}
 }
 
-func (c *cache[K, V]) onAccess(n node.Node[K, V]) {
+func (c *cache[K, V]) onAccess(n node.Node) {
 	if c.withEviction {
 		c.evictionPolicy.access(n)
 	}
@@ -2115,10 +2416,10 @@ func (c *cache[K, V]) climb() {
 // newTask allocates a task. Tasks are not pooled: writers on every P would take them and
 // maintenance on one P would return them, so writers would mostly steal from the pool of that P,
 // which costs more than the allocation.
-func newTask[K comparable, V any](n, old node.Node[K, V], writeReason reason) *task[K, V] {
-	return &task[K, V]{
-		n:           n,
-		old:         old,
+func newTask(n, old node.Node, writeReason reason) *task {
+	return &task{
+		n:           node.PointerOf(n),
+		old:         node.PointerOf(old),
 		writeReason: writeReason,
 	}
 }
@@ -2252,6 +2553,9 @@ func (c *cache[K, V]) evictionOrder(hottest bool) iter.Seq[Entry[K, V]] {
 			seq = c.evictionPolicy.hottest()
 		}
 
+		// Deferred before the unlock, so that it runs after it: writers that ran during the
+		// iteration could not take the lock, and left a drain required.
+		defer c.rescheduleCleanUpIfIncomplete()
 		c.evictionMutex.Lock()
 		defer c.evictionMutex.Unlock()
 		c.maintenance(nil)
@@ -2268,13 +2572,24 @@ func (c *cache[K, V]) evictionOrder(hottest bool) iter.Seq[Entry[K, V]] {
 	}
 }
 
-func (c *cache[K, V]) makeRetired(n node.Node[K, V]) {
+// retire reports the removal or replacement of n, which held value, to OnAtomicDeletion and
+// retires n, under the bucket lock that the caller holds. The listener runs first: if it calls
+// runtime.Goexit, n stays alive and in the table, and the timer wheel and the policy still hold
+// it, so that a removal by maintenance is retried on its next pass. Retired first, an expired n
+// would also leave the timer wheel, which does not reschedule a retired node, and in a cache
+// without a maximum size only a write of its key would remove it.
+func (c *cache[K, V]) retire(n node.Node, value V, cause DeletionCause) {
+	c.notifyAtomicDeletion(c.nodeManager.Key(n), value, cause)
+	c.makeRetired(n)
+}
+
+func (c *cache[K, V]) makeRetired(n node.Node) {
 	if n != nil && c.withMaintenance && n.IsAlive() {
 		n.Retire()
 	}
 }
 
-func (c *cache[K, V]) makeDead(n node.Node[K, V]) {
+func (c *cache[K, V]) makeDead(n node.Node) {
 	if !c.withMaintenance {
 		return
 	}
@@ -2284,11 +2599,4 @@ func (c *cache[K, V]) makeDead(n node.Node[K, V]) {
 	} else if !n.IsDead() {
 		n.Die()
 	}
-}
-
-func getCause[K comparable, V any](n node.Node[K, V], nowNano int64, cause DeletionCause) DeletionCause {
-	if n.HasExpired(nowNano) {
-		return CauseExpiration
-	}
-	return cause
 }

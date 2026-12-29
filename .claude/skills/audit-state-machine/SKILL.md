@@ -74,8 +74,9 @@ it overwrites matters.
 alive → retired → dead, one way only. Generated `IsAlive`/`IsRetired`/`IsDead`, `Retire`, `Die`
 (`cmd/generator/node.go`); `makeRetired` and `makeDead` (`cache_impl.go`); `policy.makeDead`,
 `policy.updateNode` (`policy.go`); the wheel's `IsAlive` check (`internal/expiration/wheel.go`).
-In-place updates reuse a node (`CanSetValue`, `atomicSet`), including an expired node that is
-still in the table.
+In-place updates reuse a live node (`CanSetValue`, `atomicSet`) when its deadline does not move
+earlier; a write over an expired node that is still in the table, or one that moves the deadline
+earlier, replaces it.
 
 1. Can any path move a node backwards (dead → alive, retired → alive), or give a retired or
    dead node a new value in place?
@@ -96,11 +97,14 @@ registry is a second dimension: `finish` and `adopt` remove it before they close
 write can remove it while it is still loading. A call leaves the registry in two ways:
 
 - by identity: `deleteCall` removes it only if it is still the registered call (from `finish`,
-  `adopt`, `submitRefresh`);
+  `adopt`, `doBulkCall`, `abandonCall`);
 - by key: `group.delete` and `group.invalidate` remove whatever call is registered, without
   comparing, on every write and invalidation that cancels a load (`mutation.go`, `cache_impl.go`);
   `deleteOnRemoval` removes it on an eviction or expiration of the key; `startCall` replaces a
-  refresh that is `superseded`.
+  refresh that is `superseded`, and a refresh that registers replaces any call started from
+  another base (`call.base`): a load still in flight when the key has a live value, or a
+  refresh of a node that has expired since. The replaced call is not cancelled: it completes
+  for the callers that joined it, and its commit is refused or keeps the live value.
 
 Flags that qualify the result: `refused`, `isNotFound`, `ownerCtxDone`, `isFake`,
 `node`/`expiresAt`. `group.submitRefresh` adds a small machine of its own: `submitted`,
@@ -109,7 +113,8 @@ Flags that qualify the result: `refused`, `isNotFound`, `ownerCtxDone`, `isFake`
 1. Is every registered call finished exactly once, on every path: success, error, not found,
    panic, `Goexit`, an executor that panics, never runs the task or runs it after
    `submitRefresh` abandoned it? A call never finished blocks its waiters forever; one finished
-   twice panics on `close`.
+   twice panics on `close`. If the clock panics or exits under the bucket lock in
+   `readForAdoption`, check both that call and the earlier calls owned by `bulkLoadOrJoin`.
 2. Are the result fields written before `done` is closed on every path, and never after?
 3. Can a removal by key drop a registration that the write or removal it follows did not
    supersede: a load registered after the write cancelled the earlier one, or a call of a bulk

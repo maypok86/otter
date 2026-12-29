@@ -17,6 +17,7 @@ package otter
 import (
 	"errors"
 
+	"github.com/maypok86/otter/v2/internal/xlog"
 	"github.com/maypok86/otter/v2/stats"
 )
 
@@ -142,7 +143,10 @@ type Options[K comparable, V any] struct {
 	//
 	// Automatic refreshes are performed when the first stale request for an entry occurs. The request
 	// triggering the refresh will make an asynchronous call to Loader.Reload to get a new value.
-	// Until refresh is completed, requests will continue to return the old value.
+	// Until refresh is completed, requests will continue to return the old value. Registering the
+	// refresh locks the entry's hash table bucket, so the triggering request may wait for a
+	// Compute function, OnAtomicDeletion, a weigher or a calculator of another key in the bucket,
+	// or for a growth of the hash table.
 	//
 	// NOTE: all errors returned during refresh will be logged (using Logger) and then swallowed.
 	//
@@ -165,8 +169,14 @@ type Options[K comparable, V any] struct {
 	// another function that runs under a bucket lock may deadlock, and OnDeletion may run under the
 	// eviction policy's lock.
 	//
-	// Beware that configuring a cache with an executor that discards tasks or never runs them may
-	// experience non-deterministic behavior.
+	// With an executor other than the default one, maintenance that a pass leaves unfinished waits
+	// for the next read or write of the cache, or for the next periodic clean-up of a cache with
+	// expiration, so an idle cache may stay above its maximum size until then.
+	//
+	// Beware that the executor must run every task it accepts: one that discards tasks or never runs
+	// them loses deletion events and refreshes, and a lost refresh of an absent key makes each Get
+	// of the key wait for it until the Get's context ends; a queued one makes it wait for the tasks
+	// ahead of it.
 	//
 	// WARNING: The executor must not make the caller wait for other tasks, as a pool that blocks the
 	// submitter while all of its workers are busy does. The cache submits tasks while it holds its locks
@@ -192,13 +202,16 @@ type Options[K comparable, V any] struct {
 	// expired or refreshed. By default, time.Now().UnixNano() is used.
 	//
 	// The primary intent of this option is to facilitate testing of caches which have been configured
-	// with ExpiryCalculator or RefreshCalculator.
+	// with ExpiryCalculator or RefreshCalculator. Another is to make reads cheaper at the cost of
+	// precision, with a clock created by NewCoarseClock.
 	//
 	// NOTE: this clock is not used when recording statistics.
 	Clock Clock
 	// Logger specifies the Logger implementation that will be used for logging warning and errors.
 	//
 	// The cache will use slog.Default() by default.
+	//
+	// WARNING: The logger may run while the cache holds its locks and must not call the cache.
 	Logger Logger
 }
 
@@ -241,7 +254,7 @@ func (o *Options[K, V]) getWeigher() func(key K, value V) uint32 {
 
 func (o *Options[K, V]) getLogger() Logger {
 	if o.Logger == nil {
-		return newDefaultLogger()
+		return xlog.Default()
 	}
 	return o.Logger
 }

@@ -39,12 +39,21 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go 1.x
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
 
       - name: Unit tests
         run: make test.unit
+
+      # The weekly run in lincheck.yml checks for long. This one catches a change that breaks
+      # linearizability often enough to show within a minute, which some races only do without
+      # the race detector.
+      - name: Check linearizability
+        working-directory: lincheck
+        env:
+          LINCHECK_DURATION: 1m
+        run: go test -timeout 10m .
 
       - name: Process coverage report
         if: matrix.platform == 'ubuntu-latest'

@@ -25,6 +25,8 @@ import (
 
 type nonTickingClock struct {
 	now atomic.Int64
+	// afterRead can advance time between a lookup and the next clock read.
+	afterRead func()
 }
 
 func newNonTickingClock() *nonTickingClock {
@@ -32,7 +34,11 @@ func newNonTickingClock() *nonTickingClock {
 }
 
 func (c *nonTickingClock) NowNano() int64 {
-	return c.now.Load()
+	now := c.now.Load()
+	if c.afterRead != nil {
+		c.afterRead()
+	}
+	return now
 }
 
 func (c *nonTickingClock) Tick(duration time.Duration) <-chan time.Time {
@@ -109,4 +115,24 @@ func TestCustomSource(t *testing.T) {
 	require.Equal(t, 1, len(c.Tick(time.Second)))
 	c.Sleep(20 * time.Millisecond)
 	c.ProcessTick()
+}
+
+func TestCoarseClock_NonPositiveResolution(t *testing.T) {
+	t.Parallel()
+
+	require.Panics(t, func() { NewCoarseClock(0) })
+	require.Panics(t, func() { NewCoarseClock(-time.Second) })
+}
+
+func TestCoarseSource(t *testing.T) {
+	t.Parallel()
+
+	cc := NewCoarseClock(time.Millisecond)
+	t.Cleanup(cc.Stop)
+	c := newTimeSource(cc)
+	c.Init()
+	start := c.NowNano()
+	c.Sleep(5 * time.Millisecond)
+	c.ProcessTick()
+	require.GreaterOrEqual(t, c.NowNano(), start)
 }

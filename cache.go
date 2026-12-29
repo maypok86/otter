@@ -149,7 +149,8 @@ func (c *Cache[K, V]) SetIfAbsent(key K, value V) (V, bool) {
 // This call locks a hash table bucket while the compute function
 // is executed. It means that modifications on other entries in
 // the bucket will be blocked until the remappingFunc executes, and so will
-// a growth of the hash table, during which writes of every key wait.
+// refreshes of them, a growth of the hash table and an eviction or expiration of an entry in the
+// bucket, during which writes of every key wait.
 // Consider this when the function includes long-running operations.
 //
 // WARNING: The function may only read entries with [Cache.GetIfPresent],
@@ -175,7 +176,8 @@ func (c *Cache[K, V]) Compute(
 // This call locks a hash table bucket while the compute function
 // is executed. It means that modifications on other entries in
 // the bucket will be blocked until the valueFn executes, and so will
-// a growth of the hash table, during which writes of every key wait.
+// refreshes of them, a growth of the hash table and an eviction or expiration of an entry in the
+// bucket, during which writes of every key wait.
 // Consider this when the function includes long-running operations.
 //
 // WARNING: The function may only read entries with [Cache.GetIfPresent],
@@ -211,7 +213,8 @@ func (c *Cache[K, V]) ComputeIfAbsent(
 // This call locks a hash table bucket while the compute function
 // is executed. It means that modifications on other entries in
 // the bucket will be blocked until the valueFn executes, and so will
-// a growth of the hash table, during which writes of every key wait.
+// refreshes of them, a growth of the hash table and an eviction or expiration of an entry in the
+// bucket, during which writes of every key wait.
 // Consider this when the function includes long-running operations.
 //
 // WARNING: The function may only read entries with [Cache.GetIfPresent],
@@ -259,11 +262,16 @@ func (c *Cache[K, V]) SetRefreshableAfter(key K, refreshableAfter time.Duration)
 // simply waits for that goroutine to finish and returns its loaded value. Note that
 // multiple goroutines can concurrently load values for distinct keys.
 //
+// A write or an invalidation of key during the load discards the loaded value: Get then returns
+// the value key has or loads key again, until ctx is done, so the loader may be called more than
+// once. A Get whose ctx is already done returns a cached value but does not load a missing one.
+//
 // No observable state associated with this cache is modified until loading completes.
 //
 // WARNING: When performing a refresh (see [RefreshCalculator]),
 // the [Loader] will receive a context wrapped in [context.WithoutCancel].
 // If you need to control refresh cancellation, you can use closures or values stored in the context.
+// A Get that starts a refresh may wait for a lock of the cache, see [Options.RefreshCalculator].
 //
 // WARNING: [Loader] must not attempt to update any mappings of this cache directly.
 //
@@ -283,6 +291,11 @@ func (c *Cache[K, V]) Get(ctx context.Context, key K, loader Loader[K, V]) (V, e
 // simply waits for that goroutine to finish and returns its loaded value. Note that
 // multiple goroutines can concurrently load values for distinct keys.
 //
+// A write or an invalidation of a key during the load discards its loaded value: BulkGet then
+// takes the value the key has or loads the key again, until ctx is done, so the bulk loader may be
+// called more than once. A BulkGet whose ctx is already done returns the cached values but does not
+// load the missing ones.
+//
 // No observable state associated with this cache is modified until loading completes.
 //
 // NOTE: duplicate elements in keys will be ignored.
@@ -290,6 +303,7 @@ func (c *Cache[K, V]) Get(ctx context.Context, key K, loader Loader[K, V]) (V, e
 // WARNING: When performing a refresh (see [RefreshCalculator]),
 // the [BulkLoader] will receive a context wrapped in [context.WithoutCancel].
 // If you need to control refresh cancellation, you can use closures or values stored in the context.
+// A BulkGet that starts a refresh may wait for a lock of the cache, see [Options.RefreshCalculator].
 //
 // WARNING: [BulkLoader] must not attempt to update any mappings of this cache directly.
 //
@@ -306,8 +320,11 @@ func (c *Cache[K, V]) BulkGet(ctx context.Context, keys []K, bulkLoader BulkLoad
 // previous value (if any) will continue to be returned by any Get unless it is evicted.
 // If the new value is loaded successfully, it will replace the previous value in the cache;
 // If refreshing returned an error, the previous value will remain, and the error will be logged
-// using [Logger] and swallowed, except for [ErrNotFound], which removes the entry. If another goroutine is currently
-// loading the value for key, then this method does not perform an additional load.
+// using [Logger] and swallowed, except for [ErrNotFound], which removes the entry. If a load or refresh of the
+// key that started from its current state is in flight, this method joins it instead of loading again.
+// A joined load by Get or BulkGet whose loader returns an error other than [ErrNotFound] after its
+// caller's context has ended is loaded again, unless the key was written or invalidated since the
+// refresh was requested.
 // If the key is written, invalidated or expires after the refresh was requested, the loaded
 // value is discarded and the cache keeps the newer state.
 //
@@ -339,8 +356,11 @@ func (c *Cache[K, V]) Refresh(ctx context.Context, key K, loader Loader[K, V]) <
 // If the new value is loaded successfully, it will replace the previous value in the cache;
 // If refreshing returned an error, the previous values will remain, and the error will be logged
 // using [Logger] and swallowed, an [ErrNotFound] for the whole bulk included. A key that the
-// [BulkLoader] leaves out of its result is not found, and its entry is removed. If another goroutine is currently
-// loading the value for key, then this method does not perform an additional load.
+// [BulkLoader] leaves out of its result is not found, and its entry is removed. If a load or refresh of the
+// key that started from its current state is in flight, this method joins it instead of loading again.
+// A joined load by Get or BulkGet whose loader returns an error other than [ErrNotFound] after its
+// caller's context has ended is loaded again, unless the key was written or invalidated since the
+// refresh was requested.
 // If the key is written, invalidated or expires after the refresh was requested, the loaded
 // value is discarded and the cache keeps the newer state.
 //
@@ -503,13 +523,19 @@ func (c *Cache[K, V]) Coldest() iter.Seq[Entry[K, V]] {
 	return c.cache.Coldest()
 }
 
-// StopAllGoroutines stops all goroutines launched by the cache.
-// It returns true if the call stops goroutines, false if goroutines have already been stopped.
+// StopAllGoroutines stops the goroutine that periodically cleans up a cache with expiration.
+// It returns false if an earlier call has stopped it or the cache has no expiration, and true
+// otherwise, also when the goroutine has already returned by itself.
+// It neither stops nor waits for the tasks given to the Executor (loads, refreshes, OnDeletion
+// calls), and later operations still submit them.
 //
 // NOTE: In the vast majority of cases, you do not need to call this method: once the cache is no
-// longer reachable, the goroutines stop at the next tick of the Clock. However, it can sometimes be
-// useful, for example with a Clock that does not tick, or when using synctest.
+// longer reachable, the goroutine stops at the next tick of the Clock. However, it can sometimes be
+// useful, for example with a Clock that does not tick. With testing/synctest, call it before the
+// bubble's function returns: time in the bubble stops then, and the goroutine would never see its
+// next tick.
 // You can think of this method as analogous to the Stop method of [time.Timer].
+// It does not stop the goroutine of a [CoarseClock], which belongs to the clock.
 //
 // WARNING: StopAllGoroutines must not be called from a function that the cache runs, such as a
 // deletion listener: it waits for the periodic clean-up goroutine, which may be the one running it.

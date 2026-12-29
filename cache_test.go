@@ -465,6 +465,97 @@ func TestCache_InvalidateAll(t *testing.T) {
 	})
 }
 
+// InvalidateAll reports the entries that have expired as expired, as every other removal of an
+// expired entry does.
+func TestCache_InvalidateAllExpired(t *testing.T) {
+	t.Parallel()
+
+	spec := cacheSpec{expiry: withExpiry, population: []populationKind{partialCache, fullCache}, executor: allExecutors}
+	forEachSpec(t, spec, func(t *testing.T, cc *cacheContext) {
+		cc.advance(2 * specExpiry)
+		cc.cache.InvalidateAll()
+		require.Zero(t, cc.cache.EstimatedSize())
+		events := make([]DeletionEvent[int, int], 0, len(cc.original))
+		for _, key := range cc.keys() {
+			events = append(events, DeletionEvent[int, int]{Key: key, Value: cc.original[key], Cause: CauseExpiration})
+		}
+		cc.run()
+		cc.requireDeletionsByKey(t, events...)
+	})
+}
+
+func TestCache_NonReflexiveKey(t *testing.T) {
+	t.Parallel()
+
+	rec := stats.NewCounter()
+	c := Must(&Options[float64, int]{
+		MaximumSize:       2,
+		RefreshCalculator: RefreshCreating[float64, int](time.Hour),
+		StatsRecorder:     rec,
+	})
+	key := math.NaN()
+	c.Set(1, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Bound retries even if a regression lets the invalid key reach the loader.
+	load := LoaderFunc[float64, int](func(context.Context, float64) (int, error) {
+		cancel()
+		return 1, nil
+	})
+	bulk := BulkLoaderFunc[float64, int](func(context.Context, []float64) (map[float64]int, error) {
+		cancel()
+		return map[float64]int{2: 20}, nil
+	})
+	keys := []float64{1, 2, key}
+	require.PanicsWithValue(t, invalidKey, func() { c.Set(key, 1) })
+	require.PanicsWithValue(t, invalidKey, func() { c.SetIfAbsent(key, 1) })
+	require.PanicsWithValue(t, invalidKey, func() { c.Compute(key, nil) })
+	require.PanicsWithValue(t, invalidKey, func() { c.ComputeIfAbsent(key, nil) })
+	require.PanicsWithValue(t, invalidKey, func() { _, _ = c.Get(ctx, key, load) })
+	require.PanicsWithValue(t, invalidKey, func() { _, _ = c.BulkGet(ctx, keys, bulk) })
+	require.PanicsWithValue(t, invalidKey, func() { c.Refresh(ctx, key, load) })
+	require.PanicsWithValue(t, invalidKey, func() { c.BulkRefresh(ctx, keys, bulk) })
+	require.NoError(t, ctx.Err())
+	require.Zero(t, rec.Snapshot().Hits)
+	require.Equal(t, 1, c.EstimatedSize())
+	require.Zero(t, c.cache.singleflight.calls.Size())
+
+	_, ok := c.GetIfPresent(key)
+	require.False(t, ok)
+	c.InvalidateAll()
+	c.CleanUp()
+	require.Zero(t, c.EstimatedSize())
+}
+
+func TestCache_BulkLoaderIgnoresNonReflexiveExtras(t *testing.T) {
+	t.Parallel()
+
+	c := Must(&Options[float64, int]{MaximumSize: 10})
+	loader := BulkLoaderFunc[float64, int](func(context.Context, []float64) (map[float64]int, error) {
+		return map[float64]int{1: 10, 2: 20, math.NaN(): 30}, nil
+	})
+	got, err := c.BulkGet(context.Background(), []float64{1}, loader)
+	require.NoError(t, err)
+	require.Equal(t, map[float64]int{1: 10}, got)
+	v, ok := c.GetIfPresent(2)
+	require.True(t, ok)
+	require.Equal(t, 20, v)
+	require.Equal(t, 2, c.EstimatedSize())
+}
+
+func TestCache_CompositeKeyWithNaN(t *testing.T) {
+	t.Parallel()
+
+	type key struct{ Parts [2]complex128 }
+	c := Must(&Options[key, int]{MaximumSize: 1})
+	bad := key{Parts: [2]complex128{1, complex(0, math.NaN())}}
+	require.PanicsWithValue(t, invalidKey, func() { c.Set(bad, 1) })
+	c.Set(key{}, 2)
+	v, ok := c.GetIfPresent(key{})
+	require.True(t, ok)
+	require.Equal(t, 2, v)
+}
+
 // An update of every entry replaces each value once, and concurrent reads find every new value.
 func TestCache_Set(t *testing.T) {
 	t.Parallel()
@@ -1588,4 +1679,154 @@ func TestCache_GetEntryQuietlyDuringReplacement(t *testing.T) {
 	c.Set(1, "b")
 	require.True(t, found)
 	require.Equal(t, "a", got)
+}
+
+// A cache without expiration has no periodic clean-up goroutine, so StopAllGoroutines has nothing
+// to stop.
+func TestCache_StopAllGoroutinesWithoutExpiration(t *testing.T) {
+	t.Parallel()
+
+	c := Must(&Options[int, int]{MaximumSize: 10})
+	require.False(t, c.StopAllGoroutines())
+}
+
+// A clock whose Tick channel is closed delivers no ticks. The periodic clean-up goroutine returns
+// instead of spinning on the always-ready channel, which would also keep the cache reachable.
+func TestCache_ClosedTickChannelEndsPeriodicCleanUp(t *testing.T) {
+	t.Parallel()
+
+	clock := &manualTickClock{nonTickingClock: newNonTickingClock(), ticks: make(chan time.Time)}
+	close(clock.ticks)
+	c := Must(&Options[int, int]{
+		MaximumSize:      10,
+		ExpiryCalculator: ExpiryWriting[int, int](time.Hour),
+		Clock:            clock,
+	})
+	t.Cleanup(func() { c.StopAllGoroutines() })
+	c.Set(1, 1)
+
+	select {
+	case <-c.cache.done:
+	case <-time.After(time.Second):
+		require.Fail(t, "the periodic clean-up goroutine did not return on a closed tick channel")
+	}
+	v, ok := c.GetIfPresent(1)
+	require.True(t, ok)
+	require.Equal(t, 1, v)
+}
+
+// manualTickClock delivers a tick when the test sends one.
+type manualTickClock struct {
+	*nonTickingClock
+	ticks chan time.Time
+}
+
+func (c *manualTickClock) Tick(time.Duration) <-chan time.Time {
+	return c.ticks
+}
+
+// A tick that comes while an iteration or a save holds the policy's lock is skipped, so that
+// StopAllGoroutines called from the loop body or the writer does not wait for a clean-up that waits
+// for the lock its caller holds.
+func TestCache_StopAllGoroutinesWhileIterating(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		iterate func(c *Cache[int, int], body func())
+	}{
+		{name: "Hottest", iterate: func(c *Cache[int, int], body func()) {
+			for range c.Hottest() {
+				body()
+				break
+			}
+		}},
+		{name: "Coldest", iterate: func(c *Cache[int, int], body func()) {
+			for range c.Coldest() {
+				body()
+				break
+			}
+		}},
+		{name: "SaveCacheTo", iterate: func(c *Cache[int, int], body func()) {
+			require.NoError(t, SaveCacheTo(c, &callingWriter{call: body}))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			clock := &manualTickClock{nonTickingClock: newNonTickingClock(), ticks: make(chan time.Time)}
+			c := Must(&Options[int, int]{
+				MaximumSize:      100,
+				ExpiryCalculator: ExpiryWriting[int, int](time.Hour),
+				Clock:            clock,
+			})
+			for i := range 10 {
+				c.Set(i, i)
+			}
+
+			ran := false
+			completes(t, "StopAllGoroutines in "+tt.name, func() {
+				tt.iterate(c, func() {
+					ran = true
+					// the channel is unbuffered: the periodic goroutine has the tick
+					clock.ticks <- time.Time{}
+					require.True(t, c.StopAllGoroutines())
+				})
+			})
+			require.True(t, ran)
+		})
+	}
+}
+
+// callingWriter calls call on the second write: the first one, of the maximum, comes before
+// SaveCacheTo takes the policy's lock.
+type callingWriter struct {
+	call func()
+	n    int
+}
+
+func (w *callingWriter) Write(p []byte) (int, error) {
+	w.n++
+	if w.n == 2 {
+		w.call()
+	}
+	return len(p), nil
+}
+
+// A tick that comes while the policy's lock is held is skipped, but it leaves a drain required,
+// which the holder runs when it releases the lock. Otherwise an idle cache would keep expired
+// entries until a tick or a write that may never come.
+func TestCache_SkippedTickCleansUpOnceTheLockIsReleased(t *testing.T) {
+	t.Parallel()
+
+	clock := &manualTickClock{nonTickingClock: newNonTickingClock(), ticks: make(chan time.Time)}
+	var expired atomic.Int64
+	c := Must(&Options[int, int]{
+		MaximumSize:      100,
+		ExpiryCalculator: ExpiryWriting[int, int](time.Second),
+		Clock:            clock,
+		OnDeletion: func(e DeletionEvent[int, int]) {
+			if e.Cause == CauseExpiration {
+				expired.Add(1)
+			}
+		},
+	})
+	t.Cleanup(func() { c.StopAllGoroutines() })
+	for i := range 10 {
+		c.Set(i, i)
+	}
+	c.CleanUp()
+
+	for range c.Hottest() {
+		clock.Sleep(2 * time.Second)
+		clock.ticks <- time.Time{}
+		require.Eventually(t, func() bool {
+			return c.cache.drainStatus.Load() == required
+		}, 5*time.Second, time.Millisecond, "the skipped tick left no drain required")
+		break
+	}
+	require.Eventually(t, func() bool {
+		return expired.Load() == 10
+	}, 5*time.Second, time.Millisecond)
 }

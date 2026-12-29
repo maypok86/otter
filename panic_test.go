@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/maypok86/otter/v2/internal/lossy"
+	"github.com/maypok86/otter/v2/internal/xruntime"
 	"github.com/maypok86/otter/v2/stats"
 )
 
@@ -201,6 +204,44 @@ func TestCache_PanicInStatsIsLogged(t *testing.T) {
 	require.Contains(t, msgs, "StatsRecorder.RecordEviction panicked")
 }
 
+type exitingRecorder struct {
+	*stats.Counter
+	exit *atomic.Bool
+}
+
+func (r *exitingRecorder) RecordEviction(weight uint32) {
+	if r.exit.CompareAndSwap(true, false) {
+		runtime.Goexit()
+	}
+	r.Counter.RecordEviction(weight)
+}
+
+// A RecordEviction that calls runtime.Goexit after maintenance has expired a node does not leave
+// the node linked into the policy. An eviction for size would remove it again.
+func TestCache_GoexitInRecordEvictionUnlinksTheRemovedNode(t *testing.T) {
+	t.Parallel()
+
+	var exit atomic.Bool
+	clk := newNonTickingClock()
+	c := Must(&Options[int, int]{
+		MaximumSize:      10,
+		ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+		Clock:            clk,
+		StatsRecorder:    &exitingRecorder{Counter: stats.NewCounter(), exit: &exit},
+		Executor:         syncExecutor,
+	})
+	for i := range 5 {
+		c.Set(i, i)
+	}
+	c.CleanUp()
+
+	clk.Sleep(2 * time.Minute)
+	exit.Store(true)
+	runExiting(c.CleanUp)
+	require.False(t, exit.Load(), "RecordEviction was not called")
+	validateCache(t, c)
+}
+
 type panickingRecorder struct {
 	*stats.Counter
 }
@@ -208,6 +249,108 @@ type panickingRecorder struct {
 func (r *panickingRecorder) RecordHits(count int) { panic("stats boom") }
 
 func (r *panickingRecorder) RecordEviction(weight uint32) { panic("stats boom") }
+
+type panickingCauseRecorder struct {
+	*stats.Counter
+}
+
+func (r *panickingCauseRecorder) RecordOverflow(weight uint32) { panic("stats boom") }
+
+func (r *panickingCauseRecorder) RecordExpiration(weight uint32) { panic("stats boom") }
+
+// A panic in a stats.EvictionCauseRecorder method is logged, and RecordEviction, called before it,
+// still counts the eviction.
+func TestCache_PanicInEvictionCauseRecorderIsLogged(t *testing.T) {
+	t.Parallel()
+
+	logger := &recordingLogger{}
+	clk := newNonTickingClock()
+	counter := stats.NewCounter()
+	c := Must(&Options[int, int]{
+		MaximumSize:      10,
+		ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+		Clock:            clk,
+		Executor:         syncExecutor,
+		Logger:           logger,
+		StatsRecorder:    &panickingCauseRecorder{Counter: counter},
+	})
+
+	completes(t, "evictions with a panicking stats recorder", func() {
+		for i := range 20 {
+			c.Set(i, i)
+		}
+		c.CleanUp()
+		clk.Sleep(2 * time.Minute)
+		c.CleanUp()
+	})
+	require.Zero(t, c.EstimatedSize())
+	require.EqualValues(t, 20, counter.Snapshot().Evictions)
+	validateCache(t, c)
+
+	msgs := logger.get()
+	require.Contains(t, msgs, "StatsRecorder.RecordOverflow panicked")
+	require.Contains(t, msgs, "StatsRecorder.RecordExpiration panicked")
+}
+
+type exitingCauseRecorder struct {
+	*stats.Counter
+	exit *atomic.Value
+}
+
+func (r *exitingCauseRecorder) RecordOverflow(weight uint32) {
+	if r.exit.CompareAndSwap("RecordOverflow", "") {
+		runtime.Goexit()
+	}
+}
+
+func (r *exitingCauseRecorder) RecordExpiration(weight uint32) {
+	if r.exit.CompareAndSwap("RecordExpiration", "") {
+		runtime.Goexit()
+	}
+}
+
+// A stats.EvictionCauseRecorder method that calls runtime.Goexit after maintenance has removed a
+// node, for size or because it expired, does not leave the node linked into the policy.
+func TestCache_GoexitInEvictionCauseRecorderUnlinksTheRemovedNode(t *testing.T) {
+	t.Parallel()
+
+	for _, method := range []string{"RecordOverflow", "RecordExpiration"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			var exit atomic.Value
+			exit.Store("")
+			clk := newNonTickingClock()
+			counter := stats.NewCounter()
+			c := Must(&Options[int, int]{
+				MaximumSize:      5,
+				ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+				Clock:            clk,
+				StatsRecorder:    &exitingCauseRecorder{Counter: counter, exit: &exit},
+				Executor:         syncExecutor,
+			})
+			for i := range 5 {
+				c.Set(i, i)
+			}
+			c.CleanUp()
+
+			exit.Store(method)
+			if method == "RecordOverflow" {
+				runExiting(func() {
+					c.Set(5, 5)
+					c.CleanUp()
+				})
+			} else {
+				clk.Sleep(2 * time.Minute)
+				runExiting(c.CleanUp)
+			}
+			require.Empty(t, exit.Load(), "%s was not called", method)
+			// RecordEviction runs first, so it counted the eviction during which maintenance exited.
+			require.EqualValues(t, 1, counter.Snapshot().Evictions)
+			validateCache(t, c)
+		})
+	}
+}
 
 // A panicking custom executor does not leave the eviction lock held.
 func TestCache_PanicInExecutorDoesNotStopMaintenance(t *testing.T) {
@@ -600,6 +743,88 @@ func TestCache_PanicInExecutorFinishesRegisteredRefresh(t *testing.T) {
 	}
 }
 
+// An executor that calls runtime.Goexit while it is handed a refresh leaves the registered calls
+// finished, as one that panics does: left registered, they would block every later load and
+// refresh of the key.
+func TestCache_GoexitInExecutorFinishesRegisteredRefresh(t *testing.T) {
+	t.Parallel()
+
+	for _, bulk := range []bool{false, true} {
+		for _, scheduled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("bulk=%v/scheduled=%v", bulk, scheduled), func(t *testing.T) {
+				t.Parallel()
+
+				var (
+					failing atomic.Bool
+					loads   atomic.Int64
+				)
+				gate := make(chan struct{})
+				ran := make(chan struct{})
+				c := Must(&Options[int, int]{
+					RefreshCalculator: RefreshWriting[int, int](time.Hour),
+					Executor: func(fn func()) {
+						if !failing.Load() {
+							go fn()
+							return
+						}
+						if scheduled {
+							go func() {
+								defer close(ran)
+								<-gate
+								fn()
+							}()
+						}
+						runtime.Goexit()
+					},
+				})
+
+				failing.Store(true)
+				exited := make(chan struct{})
+				// Goexit ends the goroutine that requests the refresh.
+				go func() {
+					defer close(exited)
+					if bulk {
+						_ = c.BulkRefresh(context.Background(), []int{1}, BulkLoaderFunc[int, int](func(ctx context.Context, keys []int) (map[int]int, error) {
+							loads.Add(1)
+							return map[int]int{1: 1}, nil
+						}))
+					} else {
+						_ = c.Refresh(context.Background(), 1, LoaderFunc[int, int](func(ctx context.Context, key int) (int, error) {
+							loads.Add(1)
+							return 1, nil
+						}))
+					}
+					t.Error("the refresh returned although the executor exited")
+				}()
+				<-exited
+				failing.Store(false)
+				if scheduled {
+					close(gate)
+					completes(t, "the task the executor scheduled before exiting", func() {
+						<-ran
+					})
+				}
+				require.Zero(t, loads.Load(), "the abandoned refresh ran")
+
+				completes(t, "Get after a refresh the executor did not run", func() {
+					v, err := c.Get(context.Background(), 1, LoaderFunc[int, int](func(ctx context.Context, key int) (int, error) {
+						return 2, nil
+					}))
+					require.NoError(t, err)
+					require.Equal(t, 2, v)
+				})
+				completes(t, "Refresh after a refresh the executor did not run", func() {
+					r := <-c.Refresh(context.Background(), 1, LoaderFunc[int, int](func(ctx context.Context, key int) (int, error) {
+						return 3, nil
+					}))
+					require.NoError(t, r.Err)
+					require.Equal(t, 3, r.Value)
+				})
+			})
+		}
+	}
+}
+
 // A panic while writing a loaded value (here the weigher) wakes up the waiters, which receive
 // the panic as the load's error, and a later load of the key works.
 func TestCache_PanicWhileWritingLoadedValueWakesWaiters(t *testing.T) {
@@ -648,7 +873,7 @@ func TestCache_PanicWhileWritingLoadedValueWakesWaiters(t *testing.T) {
 	case err := <-waiter:
 		// the waiter either joined the failed load or started a load of its own
 		if err != nil {
-			var pe *panicError
+			var pe *xruntime.PanicError
 			require.ErrorAs(t, err, &pe)
 		}
 	case <-time.After(5 * time.Second):
@@ -704,7 +929,7 @@ func TestCache_LoadStatsRecordedWhenWritePanics(t *testing.T) {
 				res := <-c.Refresh(context.Background(), 1, LoaderFunc[int, int](func(ctx context.Context, key int) (int, error) {
 					return 1, nil
 				}))
-				var pe *panicError
+				var pe *xruntime.PanicError
 				require.ErrorAs(t, res.Err, &pe)
 			},
 		},
@@ -790,9 +1015,9 @@ func TestCache_PanicInRefreshIsReturnedAsError(t *testing.T) {
 	completes(t, "Refresh with a panicking loader", func() {
 		res = <-c.Refresh(context.Background(), 1, loader)
 	})
-	var pe *panicError
+	var pe *xruntime.PanicError
 	require.ErrorAs(t, res.Err, &pe)
-	require.Equal(t, "reload boom", pe.value)
+	require.Equal(t, "reload boom", pe.Value)
 
 	v, ok := c.GetIfPresent(1)
 	require.True(t, ok)
@@ -971,35 +1196,41 @@ func TestCache_GoexitWhileWritingBulkLoadedValues(t *testing.T) {
 
 // An OnAtomicDeletion that calls runtime.Goexit stops the write or removal, as a Compute function
 // that exits does: the key keeps its previous value, which every read reports, and the next write
-// of the key works. In a bounded cache the node it would have replaced or removed is retired but
-// stays mapped, until that write replaces it.
+// of the key works. The node it would have updated, replaced or removed stays alive and mapped.
 func TestCache_GoexitInOnAtomicDeletion(t *testing.T) {
 	t.Parallel()
 
 	for _, maximumSize := range []int{0, 10} {
 		for _, tt := range []struct {
-			name  string
-			write func(c *Cache[int, int])
+			name string
+			// boxed makes the value boxed first, so that the write updates the node in place;
+			// an inline string is replaced
+			boxed bool
+			write func(c *Cache[int, string])
 		}{
-			{"replacement", func(c *Cache[int, int]) { c.Set(1, 2) }},
-			{"invalidation", func(c *Cache[int, int]) { c.Invalidate(1) }},
-			{"compute", func(c *Cache[int, int]) {
-				c.Compute(1, func(int, bool) (int, ComputeOp) { return 0, InvalidateOp })
+			{"update", true, func(c *Cache[int, string]) { c.Set(1, "2") }},
+			{"replacement", false, func(c *Cache[int, string]) { c.Set(1, "2") }},
+			{"invalidation", false, func(c *Cache[int, string]) { c.Invalidate(1) }},
+			{"compute", false, func(c *Cache[int, string]) {
+				c.Compute(1, func(string, bool) (string, ComputeOp) { return "", InvalidateOp })
 			}},
 		} {
 			t.Run(fmt.Sprintf("%s/MaximumSize=%d", tt.name, maximumSize), func(t *testing.T) {
 				t.Parallel()
 
 				var exit atomic.Bool
-				c := Must(&Options[int, int]{
+				c := Must(&Options[int, string]{
 					MaximumSize: maximumSize,
-					OnAtomicDeletion: func(DeletionEvent[int, int]) {
+					OnAtomicDeletion: func(DeletionEvent[int, string]) {
 						if exit.CompareAndSwap(true, false) {
 							runtime.Goexit()
 						}
 					},
 				})
-				c.Set(1, 1)
+				if tt.boxed {
+					c.Set(1, "0")
+				}
+				c.Set(1, "1")
 				exit.Store(true)
 				done := make(chan struct{})
 				go func() {
@@ -1011,19 +1242,73 @@ func TestCache_GoexitInOnAtomicDeletion(t *testing.T) {
 
 				v, ok := c.GetIfPresent(1)
 				require.True(t, ok)
-				require.Equal(t, 1, v)
+				require.Equal(t, "1", v)
 				e, ok := c.GetEntryQuietly(1)
 				require.True(t, ok)
-				require.Equal(t, 1, e.Value)
+				require.Equal(t, "1", e.Value)
+
+				require.True(t, c.cache.hashmap.Get(1).IsAlive(), "the node was retired")
+				validateCache(t, c)
 
 				completes(t, "a write after the exited listener", func() {
-					c.Set(1, 3)
+					c.Set(1, "3")
 				})
 				v, ok = c.GetIfPresent(1)
 				require.True(t, ok)
-				require.Equal(t, 3, v)
+				require.Equal(t, "3", v)
+				validateCache(t, c)
 			})
 		}
+	}
+}
+
+// A listener that exits while maintenance removes an expired node leaves it scheduled, so the
+// next clean-up removes it. Retired first, it would leave the timer wheel and stay in the table.
+func TestCache_GoexitInOnAtomicDeletionRetriesExpiration(t *testing.T) {
+	t.Parallel()
+
+	for _, maximumSize := range []int{0, 10} {
+		t.Run(fmt.Sprintf("MaximumSize=%d", maximumSize), func(t *testing.T) {
+			t.Parallel()
+
+			var exit atomic.Bool
+			var calls atomic.Int64
+			clock := newNonTickingClock()
+			c := Must(&Options[int, int]{
+				MaximumSize:      maximumSize,
+				ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+				Clock:            clock,
+				// no maintenance on other goroutines, which could take the exit
+				Executor: func(fn func()) { fn() },
+				OnAtomicDeletion: func(e DeletionEvent[int, int]) {
+					require.Equal(t, CauseExpiration, e.Cause)
+					calls.Add(1)
+					if exit.CompareAndSwap(true, false) {
+						runtime.Goexit()
+					}
+				},
+			})
+			c.Set(1, 1)
+			c.CleanUp()
+			clock.Sleep(2 * time.Minute)
+
+			exit.Store(true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.CleanUp()
+			}()
+			<-done
+			require.False(t, exit.Load(), "the listener was not called")
+			require.NotNil(t, c.cache.hashmap.Get(1))
+			validateCache(t, c)
+
+			clock.Sleep(time.Second)
+			c.CleanUp()
+			require.Nil(t, c.cache.hashmap.Get(1), "the expired node was not removed")
+			require.Equal(t, int64(2), calls.Load())
+			validateCache(t, c)
+		})
 	}
 }
 
@@ -1078,6 +1363,62 @@ func TestCache_PanicInLoggerIsContained(t *testing.T) {
 			_ = c.GetMaximum()
 		})
 		require.LessOrEqual(t, c.EstimatedSize(), 10)
+	})
+}
+
+// exitingLogger calls runtime.Goexit when it logs an error, as a test logger that calls t.Fatal
+// from a goroutine of the cache does.
+type exitingLogger struct{}
+
+func (exitingLogger) Warn(context.Context, string, error) {}
+
+func (exitingLogger) Error(context.Context, string, error) { runtime.Goexit() }
+
+// The refresh goroutine logs a failed refresh before it reports it. A Logger that calls
+// runtime.Goexit ends that goroutine, but a manual refresh still delivers its result.
+func TestCache_GoexitInLoggerStillReportsRefresh(t *testing.T) {
+	t.Parallel()
+
+	newCache := func() *Cache[int, int] {
+		c := Must(&Options[int, int]{
+			MaximumSize:       10,
+			Logger:            exitingLogger{},
+			RefreshCalculator: RefreshWriting[int, int](time.Hour),
+		})
+		c.Set(1, 1)
+		return c
+	}
+	t.Run("Refresh", func(t *testing.T) {
+		t.Parallel()
+
+		ch := newCache().Refresh(context.Background(), 1, LoaderFunc[int, int](func(context.Context, int) (int, error) {
+			return 0, errors.New("reload failed")
+		}))
+		completes(t, "Refresh", func() {
+			require.EqualError(t, (<-ch).Err, "reload failed")
+		})
+	})
+	t.Run("BulkRefresh", func(t *testing.T) {
+		t.Parallel()
+
+		ch := newCache().BulkRefresh(context.Background(), []int{1, 2}, BulkLoaderFunc[int, int](func(context.Context, []int) (map[int]int, error) {
+			return nil, errors.New("reload failed")
+		}))
+		completes(t, "BulkRefresh", func() {
+			require.Len(t, <-ch, 2)
+		})
+	})
+}
+
+// The cache logs only errors, but safeLogger is a whole Logger, and its Warn drops a panic of the
+// user's logger as well.
+func TestSafeLogger_DropsPanics(t *testing.T) {
+	t.Parallel()
+
+	l := &safeLogger{logger: panickingLogger{}}
+	require.NotPanics(t, func() {
+		l.Warn(context.Background(), "warn", errors.New("boom"))
+		l.Error(context.Background(), "error", errors.New("boom"))
 	})
 }
 
@@ -1141,7 +1482,7 @@ func TestCache_NilLoaderOrContextDoesNotStrandKey(t *testing.T) {
 	requirePanicErrors := func(t *testing.T, e env, results ...RefreshResult[int, int]) {
 		t.Helper()
 		for _, r := range results {
-			var pe *panicError
+			var pe *xruntime.PanicError
 			require.ErrorAs(t, r.Err, &pe, "key %d", r.Key)
 		}
 		require.Zero(t, e.escaped.Load(), "a panic escaped the refresh task")
@@ -1227,5 +1568,576 @@ func TestCache_NilLoaderOrContextDoesNotStrandKey(t *testing.T) {
 			require.Equal(t, 10, res.Value)
 			require.Zero(t, e.escaped.Load(), "a panic escaped the refresh task")
 		})
+	}
+}
+
+// runExiting runs fn on a goroutine of its own, which fn may exit with runtime.Goexit.
+func runExiting(fn func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	<-done
+}
+
+// exitingExecutor runs tasks on the caller, and calls runtime.Goexit instead while exit is set.
+func exitingExecutor(exit *atomic.Bool) func(fn func()) {
+	return func(fn func()) {
+		if exit.Load() {
+			runtime.Goexit()
+		}
+		fn()
+	}
+}
+
+// An OnDeletion that calls runtime.Goexit on a caller-runs executor while maintenance reports an
+// eviction or an expiration does not leave the removed node linked into the policy.
+func TestCache_GoexitInOnDeletionUnlinksTheRemovedNode(t *testing.T) {
+	t.Parallel()
+
+	exitOnce := func(cc *cacheContext) *atomic.Bool {
+		var exit atomic.Bool
+		cc.onDeletion = func(DeletionEvent[int, int]) {
+			if exit.CompareAndSwap(true, false) {
+				runtime.Goexit()
+			}
+		}
+		exit.Store(true)
+		return &exit
+	}
+
+	t.Run("eviction", func(t *testing.T) {
+		t.Parallel()
+
+		forEachSpec(t, cacheSpec{
+			maximum:    []maximumKind{sizeBounded, weightBounded},
+			population: []populationKind{fullCache},
+			executor:   []executorKind{callerRuns},
+		}, func(t *testing.T, cc *cacheContext) {
+			exit := exitOnce(cc)
+			// The write's drain runs inline and evicts an entry, whose OnDeletion exits.
+			runExiting(func() { cc.cache.Set(absentKey, 1) })
+			require.False(t, exit.Load(), "OnDeletion was not called")
+			// A node left linked would still count, and a pass over the maximum would evict it
+			// again. A removal brings the policy within its maximum first, and it then stays.
+			for _, key := range cc.keys() {
+				if _, ok := cc.cache.GetEntryQuietly(key); ok {
+					cc.cache.Invalidate(key)
+					break
+				}
+			}
+			cc.check(t)
+		})
+	})
+	t.Run("expiration", func(t *testing.T) {
+		t.Parallel()
+
+		forEachSpec(t, cacheSpec{
+			expiry:     withExpiry,
+			population: []populationKind{fullCache},
+			executor:   []executorKind{callerRuns},
+		}, func(t *testing.T, cc *cacheContext) {
+			exit := exitOnce(cc)
+			cc.advance(2 * specExpiry)
+			runExiting(cc.cache.CleanUp)
+			require.False(t, exit.Load(), "OnDeletion was not called")
+			cc.check(t)
+		})
+	})
+}
+
+// An executor that calls runtime.Goexit when it is handed the drain that an in-place write or
+// SetExpiresAfter submits does not lose the reconcile task of a changed weight or an earlier
+// deadline.
+func TestCache_GoexitInExecutorKeepsTheReconcileTask(t *testing.T) {
+	t.Parallel()
+
+	t.Run("weight", func(t *testing.T) {
+		t.Parallel()
+
+		var exit atomic.Bool
+		c := Must(&Options[int, int]{
+			MaximumWeight: 10,
+			Weigher:       func(_, v int) uint32 { return uint32(v) },
+			Executor:      exitingExecutor(&exit),
+		})
+		c.Set(1, 1)
+		c.CleanUp()
+
+		exit.Store(true)
+		// The executor exits after the write's task is pushed, and the drain stays required.
+		runExiting(func() { c.Set(2, 1) })
+		// In place, from 1 to 9: the access finds the drain required and submits it.
+		runExiting(func() { c.Set(1, 9) })
+		exit.Store(false)
+		validateCache(t, c)
+	})
+	t.Run("SetExpiresAfter", func(t *testing.T) {
+		t.Parallel()
+
+		var exit atomic.Bool
+		clk := newNonTickingClock()
+		c := Must(&Options[int, int]{
+			MaximumSize:      10,
+			ExpiryCalculator: ExpiryWriting[int, int](time.Hour),
+			Clock:            clk,
+			Executor:         exitingExecutor(&exit),
+		})
+		c.Set(1, 1)
+		c.Set(2, 2)
+		c.CleanUp()
+
+		exit.Store(true)
+		runExiting(func() {
+			// Reads of another key fill this goroutine's stripe of the read buffer, so the
+			// access of SetExpiresAfter is dropped and it submits a drain.
+			for c.cache.readBuffer.Add(c.cache.hashmap.Get(2)) != lossy.Full {
+			}
+			c.SetExpiresAfter(1, time.Minute)
+		})
+		exit.Store(false)
+
+		clk.Sleep(2 * time.Minute)
+		c.CleanUp()
+		require.Equal(t, 1, c.EstimatedSize(), "the entry is not removed at its new deadline")
+	})
+}
+
+// An executor that calls runtime.Goexit when a writer that found the write buffer full submits
+// a drain does not lose the writer's task: the entry stays evictable.
+func TestCache_GoexitInExecutorKeepsTheTaskOfAFullBuffer(t *testing.T) {
+	t.Parallel()
+
+	var exit atomic.Bool
+	c := Must(&Options[int, int]{
+		MaximumSize: 10,
+		Executor:    exitingExecutor(&exit),
+	})
+	exit.Store(true)
+	// Each drain submission exits after its write's task is pushed, until the buffer is full.
+	for i := range int(maxWriteBufferSize) + 5 {
+		runExiting(func() { c.Set(i, i) })
+	}
+	exit.Store(false)
+	validateCache(t, c)
+	require.LessOrEqual(t, c.EstimatedSize(), 10)
+}
+
+// writeUntilBlocked writes keys from 0 with value v until a write blocks, which is how the
+// goroutine is found in a stack dump. The writes are bounded, so that a writer that is not
+// stopped by a Goexit fails the test instead of hanging it.
+func writeUntilBlocked(c *Cache[int, int], last *atomic.Int64, v int) {
+	for i := range 4 * int(maxWriteBufferSize) {
+		last.Store(int64(i))
+		c.Set(i, v)
+	}
+}
+
+// writeUntilBlockedOnHeavy fills the write buffer with weightless writes but for one slot, buffers
+// a write heavier than the maximum in it, and blocks on another such write.
+func writeUntilBlockedOnHeavy(c *Cache[int, int], last *atomic.Int64) {
+	for i := 0; i < 4*int(maxWriteBufferSize) && c.cache.writeBuffer.Size() < uint64(maxWriteBufferSize)-1; i++ {
+		c.Set(i, 0)
+	}
+	c.Set(-2, 11)
+	last.Store(-3)
+	c.Set(-3, 11)
+}
+
+// blockWriter holds the eviction lock through an iteration while write runs on another goroutine,
+// until the writer finds the write buffer full and blocks on the lock in performCleanUp. It
+// returns the last key written once the writer has ended.
+func blockWriter(t *testing.T, c *Cache[int, int], write func(last *atomic.Int64)) int {
+	t.Helper()
+
+	var last atomic.Int64
+	done := make(chan struct{})
+	// The iteration holds the eviction lock, so the writes fill the buffer.
+	for range c.Hottest() {
+		go func() {
+			defer close(done)
+			write(&last)
+		}()
+		// Waits for the writer that found the buffer full to block on the lock. A stack dump stops
+		// the world, so the buffer is watched first, and the dumps are spaced out.
+		for c.cache.writeBuffer.Size() < uint64(maxWriteBufferSize) {
+			runtime.Gosched()
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		buf := make([]byte, 1<<20)
+		for blocked := false; !blocked; {
+			time.Sleep(5 * time.Millisecond)
+			require.True(t, time.Now().Before(deadline), "the writer did not block on the lock")
+			size := runtime.Stack(buf, true)
+			if size == len(buf) {
+				// truncated: the parallel tests have many goroutines
+				buf = make([]byte, 2*len(buf))
+				continue
+			}
+			for _, g := range strings.Split(string(buf[:size]), "\n\n") {
+				if strings.Contains(g, "writeUntilBlocked") && strings.Contains(g, "performCleanUp") {
+					blocked = true
+				}
+			}
+		}
+		break
+	}
+	<-done
+	return int(last.Load())
+}
+
+// A writer that finds the write buffer full runs maintenance with its own task. An OnDeletion that
+// calls runtime.Goexit on a caller-runs executor, while the pass replays an entry heavier than the
+// maximum that was buffered first, does not lose that task.
+func TestCache_GoexitInWritersMaintenanceKeepsItsTask(t *testing.T) {
+	t.Parallel()
+
+	var exit atomic.Bool
+	c := Must(&Options[int, int]{
+		MaximumWeight: 10,
+		Weigher:       func(_, v int) uint32 { return uint32(v) },
+		OnDeletion: func(DeletionEvent[int, int]) {
+			if exit.CompareAndSwap(true, false) {
+				runtime.Goexit()
+			}
+		},
+		Executor: syncExecutor,
+	})
+	c.Set(-1, 1)
+	c.CleanUp()
+
+	exit.Store(true)
+	last := blockWriter(t, c, func(last *atomic.Int64) {
+		c.Set(-2, 11)
+		writeUntilBlocked(c, last, 0)
+	})
+	require.False(t, exit.Load(), "OnDeletion was not called")
+	_, ok := c.GetIfPresent(last)
+	require.True(t, ok, "the last write is not in the cache")
+	validateCache(t, c)
+}
+
+// An OnDeletion that exits again, when maintenance's defer runs the writer's task, still leaves
+// a drain required: otherwise reads and writes would stop scheduling drains, and the entries they
+// write would stay outside the policy.
+func TestCache_GoexitInWritersTaskOfInterruptedPassKeepsDraining(t *testing.T) {
+	t.Parallel()
+
+	var exits atomic.Int64
+	c := Must(&Options[int, int]{
+		MaximumWeight: 10,
+		Weigher:       func(_, v int) uint32 { return uint32(v) },
+		OnDeletion: func(DeletionEvent[int, int]) {
+			if exits.Add(-1) >= 0 {
+				runtime.Goexit()
+			}
+		},
+		Executor: syncExecutor,
+	})
+	c.Set(-1, 1)
+	c.CleanUp()
+
+	// The pass exits on the last buffered task, and its defer on the writer's own, which leaves
+	// the buffer empty.
+	exits.Store(2)
+	blockWriter(t, c, func(last *atomic.Int64) { writeUntilBlockedOnHeavy(c, last) })
+	require.LessOrEqual(t, exits.Load(), int64(0), "OnDeletion did not exit twice")
+
+	present := 0
+	for i := range 20 {
+		c.Set(-10-i, 1)
+	}
+	for i := range 20 {
+		if _, ok := c.GetEntryQuietly(-10 - i); ok {
+			present++
+		}
+	}
+	require.LessOrEqual(t, present, 10, "no drain ran after the interrupted pass")
+	validateCache(t, c)
+}
+
+// goexitClock calls runtime.Goexit on a reading while exits is set.
+type goexitClock struct {
+	*nonTickingClock
+	exits atomic.Bool
+}
+
+func (c *goexitClock) NowNano() int64 {
+	if c.exits.Load() {
+		runtime.Goexit()
+	}
+	return c.nonTickingClock.NowNano()
+}
+
+// A clock that calls runtime.Goexit while maintenance reads it interrupts the pass like a panic
+// further on: the drain is left required, so the next write schedules it.
+func TestCache_GoexitInClockDuringMaintenance(t *testing.T) {
+	t.Parallel()
+
+	clock := &goexitClock{nonTickingClock: newNonTickingClock()}
+	c := Must(&Options[int, int]{
+		MaximumSize:      10,
+		ExpiryCalculator: ExpiryWriting[int, int](time.Hour),
+		Clock:            clock,
+		// runs every drain on the writer, so no pass runs concurrently with the checks below
+		Executor: syncExecutor,
+	})
+	for i := range 20 {
+		c.Set(i, i)
+	}
+	c.CleanUp()
+
+	clock.exits.Store(true)
+	runExiting(c.CleanUp)
+	clock.exits.Store(false)
+
+	for i := 20; i < 30; i++ {
+		c.Set(i, i)
+	}
+	require.Equal(t, 10, c.EstimatedSize(), "no drain ran after the interrupted pass")
+}
+
+// exitOnceRecorder calls runtime.Goexit once, in the method armed by exit.
+type exitOnceRecorder struct {
+	*stats.Counter
+	exit *atomic.Value
+}
+
+func (r *exitOnceRecorder) exitIf(method string) {
+	if r.exit.CompareAndSwap(method, "") {
+		runtime.Goexit()
+	}
+}
+
+func (r *exitOnceRecorder) RecordHits(count int) {
+	r.exitIf("RecordHits")
+	r.Counter.RecordHits(count)
+}
+
+func (r *exitOnceRecorder) RecordMisses(count int) {
+	r.exitIf("RecordMisses")
+	r.Counter.RecordMisses(count)
+}
+
+func (r *exitOnceRecorder) RecordEviction(weight uint32) {
+	r.exitIf("RecordEviction")
+	r.Counter.RecordEviction(weight)
+}
+
+// The stats recorder runs after a write has changed the table and before the write is handed to
+// the policies. A recorder that calls runtime.Goexit there does not keep the write from them: the
+// new value is linked into the policies and the timer wheel, so it expires, and a value that a
+// Compute replaced is reported.
+func TestCache_GoexitInStatsRecorderStillUpdatesThePolicies(t *testing.T) {
+	t.Parallel()
+
+	loader := LoaderFunc[int, int](func(context.Context, int) (int, error) { return 2, nil })
+	for _, tt := range []struct {
+		name   string
+		method string
+		key    int
+		write  func(c *Cache[int, int])
+		// the previous value has expired when the write runs
+		expired bool
+		event   string
+	}{
+		{"compute/insert", "RecordMisses", 2, func(c *Cache[int, int]) {
+			c.Compute(2, func(int, bool) (int, ComputeOp) { return 2, WriteOp })
+		}, false, ""},
+		{"compute/replace", "RecordHits", 1, func(c *Cache[int, int]) {
+			c.Compute(1, func(int, bool) (int, ComputeOp) { return 2, WriteOp })
+		}, false, "1=1:Replacement"},
+		{"set/overExpired", "RecordEviction", 1, func(c *Cache[int, int]) { c.Set(1, 2) }, true, ""},
+		{"load/overExpired", "RecordEviction", 1, func(c *Cache[int, int]) {
+			_, _ = c.Get(context.Background(), 1, loader)
+		}, true, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				mu     sync.Mutex
+				events []string
+				exit   atomic.Value
+				// While hold is set, tasks wait in held: the drain that a read of the expired entry
+				// schedules would otherwise remove it before the load writes over it.
+				hold atomic.Bool
+				held []func()
+			)
+			exit.Store("")
+			clk := newNonTickingClock()
+			c := Must(&Options[int, int]{
+				MaximumSize:      10,
+				ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+				Clock:            clk,
+				StatsRecorder:    &exitOnceRecorder{Counter: stats.NewCounter(), exit: &exit},
+				Executor: func(fn func()) {
+					if hold.Load() {
+						held = append(held, fn)
+						return
+					}
+					fn()
+				},
+				OnDeletion: func(e DeletionEvent[int, int]) {
+					mu.Lock()
+					defer mu.Unlock()
+					events = append(events, fmt.Sprintf("%d=%d:%v", e.Key, e.Value, e.Cause))
+				},
+			})
+			hasEvent := func(event string) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.Contains(events, event)
+			}
+			c.Set(1, 1)
+			c.CleanUp()
+			if tt.expired {
+				clk.Sleep(2 * time.Minute)
+			}
+
+			exit.Store(tt.method)
+			hold.Store(true)
+			runExiting(func() { tt.write(c) })
+			hold.Store(false)
+			for _, fn := range held {
+				fn()
+			}
+			require.Empty(t, exit.Load(), "%s was not called", tt.method)
+			validateCache(t, c)
+			if tt.event != "" {
+				require.True(t, hasEvent(tt.event), "%s was not reported", tt.event)
+			}
+
+			clk.Sleep(2 * time.Minute)
+			c.CleanUp()
+			require.True(t, hasEvent(fmt.Sprintf("%d=2:Expiration", tt.key)), "the written value did not expire")
+			require.Zero(t, c.EstimatedSize())
+			validateCache(t, c)
+		})
+	}
+}
+
+// readForAdoption reads the clock under the key's bucket lock after the load call has been
+// registered. If the clock panics or calls runtime.Goexit there, the call (and any earlier calls
+// registered by BulkGet) must be abandoned so that waiters and later loads do not block forever.
+func TestCache_ClockFailureDuringAdoption(t *testing.T) {
+	t.Parallel()
+
+	for _, goexit := range []bool{false, true} {
+		for _, bulk := range []bool{false, true} {
+			t.Run(fmt.Sprintf("goexit=%v/bulk=%v", goexit, bulk), func(t *testing.T) {
+				t.Parallel()
+
+				// Queue maintenance: a waiter's miss must not try to expire the entry
+				// under the bucket lock held by the paused clock.
+				forEachSpec(t, cacheSpec{expiry: withExpiry}, func(t *testing.T, cc *cacheContext) {
+					checkAdoptionFailure(t, cc, bulk, goexit)
+				})
+			})
+		}
+	}
+}
+
+// waitContext selects on Done only after the waiter has joined the registered calls.
+type adoptionWaiter struct {
+	context.Context
+	joined func()
+}
+
+func (w *adoptionWaiter) Done() <-chan struct{} {
+	w.joined()
+	return w.Context.Done()
+}
+
+func checkAdoptionFailure(t *testing.T, cc *cacheContext, bulk, goexit bool) {
+	t.Helper()
+
+	keys := []int{1}
+	if bulk {
+		keys = append(keys, 2)
+	}
+	load := LoaderFunc[int, int](func(context.Context, int) (int, error) { return 10, nil })
+	get := func(ctx context.Context) error {
+		if bulk {
+			_, err := cc.cache.BulkGetContext(ctx, keys, BulkLoaderFunc[int, int](
+				func(context.Context, []int) (map[int]int, error) {
+					return map[int]int{1: 10, 2: 10}, nil
+				}))
+			return err
+		}
+		_, err := cc.cache.GetContext(ctx, 1, load)
+		return err
+	}
+
+	inAdopt := make(chan struct{})
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	var failed atomic.Bool
+	ctx := adoptionContext(cc, keys, bulk, func() {
+		// Fail on the last key, whatever the iteration order, so BulkGet has
+		// an earlier call to abandon as well.
+		if failed.Load() {
+			return
+		}
+		for _, k := range keys {
+			if !cc.cache.hasCall(k) {
+				return
+			}
+		}
+		failed.Store(true)
+		close(inAdopt)
+		<-release
+		if goexit {
+			runtime.Goexit()
+		}
+		panic("clock boom")
+	})
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		_ = get(ctx)
+	}()
+	select {
+	case <-inAdopt:
+	case <-done:
+		t.Fatal("load finished without reading the clock during adoption")
+	case <-time.After(5 * time.Second):
+		t.Fatal("load did not reach adoption")
+	}
+
+	joined := make(chan struct{})
+	waiter := &adoptionWaiter{Context: context.Background(), joined: sync.OnceFunc(func() { close(joined) })}
+	waiterErr := make(chan error, 1)
+	go func() { waiterErr <- get(waiter) }()
+	select {
+	case <-joined:
+	case err := <-waiterErr:
+		t.Fatalf("waiter did not join the load: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter did not reach waitContext")
+	}
+	resume()
+
+	var panicked any
+	var err error
+	completes(t, "owner and waiter", func() {
+		panicked = <-done
+		err = <-waiterErr
+	})
+	if goexit {
+		require.Nil(t, panicked)
+		require.ErrorIs(t, err, errLoadAbandoned)
+	} else {
+		require.Equal(t, "clock boom", panicked)
+		require.ErrorContains(t, err, "clock boom")
+	}
+	for _, k := range keys {
+		require.False(t, cc.cache.hasCall(k), "key %d call left registered", k)
+		var v int
+		completes(t, "subsequent Get", func() { v, err = cc.cache.Get(k, load) })
+		require.NoError(t, err)
+		require.Equal(t, 10, v)
 	}
 }
