@@ -36,7 +36,10 @@ func recoverCallback(logger Logger, msg string) {
 
 // safeRecorder is a stats.Recorder that recovers and logs panics of the user's recorder. The
 // cache records stats between committing a change and replaying it to the policies, where a
-// panic would leave the change out of the policies.
+// panic would leave the change out of the policies. A runtime.Goexit cannot be stopped, so a
+// write is handed to the policies in a defer around the recorder (afterWrite) or before it runs
+// (doCompute); a removal counts its eviction first and leaves a lost task to the timer wheel
+// (publish, deleteNodeFromMap).
 type safeRecorder struct {
 	recorder stats.Recorder
 	logger   Logger
@@ -65,6 +68,23 @@ func (r *safeRecorder) RecordLoadSuccess(loadTime time.Duration) {
 func (r *safeRecorder) RecordLoadFailure(loadTime time.Duration) {
 	defer recoverCallback(r.logger, "StatsRecorder.RecordLoadFailure panicked")
 	r.recorder.RecordLoadFailure(loadTime)
+}
+
+// safeCauseRecorder is a stats.EvictionCauseRecorder that recovers and logs panics of the user's
+// recorder, for the same reason as safeRecorder.
+type safeCauseRecorder struct {
+	recorder stats.EvictionCauseRecorder
+	logger   Logger
+}
+
+func (r *safeCauseRecorder) RecordOverflow(weight uint32) {
+	defer recoverCallback(r.logger, "StatsRecorder.RecordOverflow panicked")
+	r.recorder.RecordOverflow(weight)
+}
+
+func (r *safeCauseRecorder) RecordExpiration(weight uint32) {
+	defer recoverCallback(r.logger, "StatsRecorder.RecordExpiration panicked")
+	r.recorder.RecordExpiration(weight)
 }
 
 // safeLogger is a Logger that drops panics of the user's logger. The cache logs from its recovery

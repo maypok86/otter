@@ -31,7 +31,7 @@ type call[K comparable, V any] struct {
 	err   error
 	// base is the node a refresh was requested for (nil for a load or an absent key). The
 	// call's result is written only if base is still the key's node.
-	base node.Node[K, V]
+	base node.Node
 	// done is closed when the call has finished and its result may be read.
 	done       chan struct{}
 	isRefresh  bool
@@ -40,25 +40,43 @@ type call[K comparable, V any] struct {
 	// ownerCtxDone reports that the context the loader ran with had ended by the time it
 	// returned.
 	ownerCtxDone bool
-	// committed reports that the cache has decided what the call writes. It is written and
-	// read under the key's bucket lock in the cache's hash table.
-	committed bool
+	// committed reports that the cache has decided what the call writes. It is written under
+	// the key's bucket lock in the cache's hash table, before the value is published, and read
+	// under it, except by a refresh that joins without the lock (cache.startRefresh): a refresh
+	// requested after the value is visible does not join the call that wrote it.
+	committed atomic.Bool
 	// refused reports that the cache has not written the value a refresh or a load returned:
-	// the call was cancelled, or a refresh's node was replaced or expired. It is written
-	// under the key's bucket lock, before done is closed.
+	// the call was cancelled, or a refresh's node was replaced or expired; or that a refresh of
+	// a live value failed or was abandoned (group.abandon), so the key keeps that value. It is
+	// written before done is closed: under the key's bucket lock by commitCall, and by abandon,
+	// which no commit can follow.
 	refused bool
+	// again is set when a manual refresh joins this load, under the key's bucket lock, where
+	// commitCall reads it: a refresh joins a load only under that lock (see cache.startRefresh),
+	// so either commitCall sees it or the load has committed and the refresh does not join it.
+	again *loadAgain[K, V]
 	// expiresAt is when the value that the call hands to its waiters from the cache, the one it
 	// wrote or the live one it found, expires, and node is the node that held the value then;
 	// node is nil if the call hands none, and expiresAt is 0 if entries do not expire. A waiter
 	// whose Get started after the value expired does not take it (expiredBefore). Both are written
 	// before done is closed.
 	expiresAt int64
-	node      node.Node[K, V]
+	node      node.Node
 	// invalidations is group.invalidations when the bulk load that returned a fake call started.
 	invalidations uint64
 }
 
-func newCall[K comparable, V any](key K, isRefresh bool, base node.Node[K, V]) *call[K, V] {
+// loadAgain is how a load that a manual refresh joined is loaded again if it fails for its
+// owner's context (failedForOwner), which says nothing about the key: commitCall registers
+// successor, a refresh, in the load's place, and finish has it run with submit, the first
+// refresh's to join, on a goroutine of its own. The refreshes that joined the load report the
+// successor's result (cache.joinedResult). successor is written before the load's done is closed.
+type loadAgain[K comparable, V any] struct {
+	submit    func(s *call[K, V])
+	successor *call[K, V]
+}
+
+func newCall[K comparable, V any](key K, isRefresh bool, base node.Node) *call[K, V] {
 	c := &call[K, V]{
 		key:       key,
 		isRefresh: isRefresh,
@@ -66,10 +84,6 @@ func newCall[K comparable, V any](key K, isRefresh bool, base node.Node[K, V]) *
 		done:      make(chan struct{}),
 	}
 	return c
-}
-
-func (c *call[K, V]) Key() K {
-	return c.key
 }
 
 func (c *call[K, V]) Value() V {
@@ -147,12 +161,16 @@ func (m *mapCallManager[K, V]) FromPointer(ptr unsafe.Pointer) *call[K, V] {
 	return (*call[K, V])(ptr)
 }
 
+func (m *mapCallManager[K, V]) KeyOffset() uintptr {
+	return unsafe.Offsetof(call[K, V]{}.key)
+}
+
 // group runs loads and refreshes so that each key has at most one registered at a time (a
 // superseded refresh keeps running for the callers that joined it), and owns their lifecycle: a call is registered before it runs, runs with its panics and runtime.Goexit
 // caught, and is finished exactly once, whatever fails: its result is committed, then the call
 // is deleted and its waiters woken, then the commit is published.
 type group[K comparable, V any] struct {
-	calls         *hashmap.Map[K, V, *call[K, V]]
+	calls         *hashmap.Map[K, *call[K, V]]
 	initMutex     sync.Mutex
 	isInitialized atomic.Bool
 
@@ -164,7 +182,7 @@ type group[K comparable, V any] struct {
 	// executor runs refresh tasks.
 	executor func(fn func())
 	// nodeOf returns the key's node in the cache's hash table, or nil.
-	nodeOf func(key K) node.Node[K, V]
+	nodeOf func(key K) node.Node
 
 	// The counters below change on bulk loads and invalidations, while the fields above are read
 	// on every Get and write: they are kept off their cache line.
@@ -180,7 +198,7 @@ func (g *group[K, V]) init() {
 	if !g.isInitialized.Load() {
 		g.initMutex.Lock()
 		if !g.isInitialized.Load() {
-			g.calls = hashmap.New[K, V, *call[K, V]](&mapCallManager[K, V]{})
+			g.calls = hashmap.New[K, *call[K, V]](&mapCallManager[K, V]{})
 			g.isInitialized.Store(true)
 		}
 		g.initMutex.Unlock()
@@ -191,10 +209,10 @@ func (g *group[K, V]) getCall(key K) *call[K, V] {
 	return g.calls.Get(key)
 }
 
-// startLoad registers a load of key, or returns the call already registered for it. shouldLoad
-// reports that the caller registered the call and must run it.
-func (g *group[K, V]) startLoad(key K) (c *call[K, V], shouldLoad bool) {
-	return g.startCall(key, false, nil)
+// startLoad registers a load of key, which a Get missed at nowNano, or returns the call already
+// registered for it. shouldLoad reports that the caller registered the call and must run it.
+func (g *group[K, V]) startLoad(key K, nowNano int64) (c *call[K, V], shouldLoad bool) {
+	return g.startCall(key, false, nil, nowNano)
 }
 
 // startRefresh registers a refresh of key, whose node is base (nil if absent), or returns the call
@@ -204,18 +222,19 @@ func (g *group[K, V]) startLoad(key K) (c *call[K, V], shouldLoad bool) {
 // request cancels it. A call started from another base will not be written over the key's
 // current state (see isRefreshBase): a load, whose base is nil, never writes over a live value.
 // It is replaced rather than joined, and still completes for its own waiters.
-func (g *group[K, V]) startRefresh(key K, base node.Node[K, V]) (c *call[K, V], shouldLoad bool) {
-	return g.startCall(key, true, base)
+func (g *group[K, V]) startRefresh(key K, base node.Node) (c *call[K, V], shouldLoad bool) {
+	return g.startCall(key, true, base, 0)
 }
 
-func (g *group[K, V]) startCall(key K, isRefresh bool, base node.Node[K, V]) (c *call[K, V], shouldLoad bool) {
+func (g *group[K, V]) startCall(key K, isRefresh bool, base node.Node, nowNano int64) (c *call[K, V], shouldLoad bool) {
 	// A refresh's base is the key's live node, read under its bucket lock, so a call started from
-	// the same base is not superseded.
+	// the same base is not superseded. A committed call has already written its result, in place
+	// over that base, so a refresh that joined it would report that result without reloading it.
 	joins := func(c *call[K, V]) bool {
 		if isRefresh {
-			return c.base == base
+			return c.base == base && !c.committed.Load()
 		}
-		return !g.superseded(c)
+		return !g.superseded(c, nowNano)
 	}
 	// fast path
 	if c := g.getCall(key); c != nil && joins(c) {
@@ -232,20 +251,23 @@ func (g *group[K, V]) startCall(key K, isRefresh bool, base node.Node[K, V]) (c 
 	}), shouldLoad
 }
 
-// superseded reports whether c is a refresh whose base has been removed or replaced, so that its
-// result will not be written (see isRefreshBase). Writes and removals cancel a refresh of their
+// superseded reports whether c is a refresh whose base has been removed, replaced or had expired
+// by nowNano, so that its result will not be written (see isRefreshBase). An expired base stays
+// expired while c is registered: SetExpiresAfter skips an expired entry, and a write over it
+// cancels c. Writes and removals cancel a refresh of their
 // node under its bucket lock, so a refresh is superseded only by its own commit, which replaces
 // or removes the base before finish deletes the call. The next call for its key replaces it
 // rather than join it: a Get would wait for a value it then refuses. The refresh still completes
 // for the callers that joined it before. A removed or replaced node never comes back, so a
 // refresh that is superseded stays so.
-func (g *group[K, V]) superseded(c *call[K, V]) bool {
-	return c.isRefresh && c.base != nil && (!c.base.IsAlive() || g.nodeOf(c.key) != c.base)
+func (g *group[K, V]) superseded(c *call[K, V], nowNano int64) bool {
+	return c.isRefresh && c.base != nil &&
+		(!c.base.IsAlive() || c.base.HasExpired(nowNano) || g.nodeOf(c.key) != c.base)
 }
 
 // adopt finishes c, which the caller registered, with a value that is already in the cache,
 // without loading it. The value, held by n, expires at expiresAt (see call.expiresAt).
-func (g *group[K, V]) adopt(c *call[K, V], value V, expiresAt int64, n node.Node[K, V]) {
+func (g *group[K, V]) adopt(c *call[K, V], value V, expiresAt int64, n node.Node) {
 	c.value = value
 	c.expiresAt, c.node = expiresAt, n
 	g.deleteCall(c)
@@ -427,6 +449,10 @@ func (g *group[K, V]) finish(c *call[K, V]) {
 	finished = true
 	c.cancel()
 	g.publish(m)
+	if a := c.again; a != nil && a.successor != nil {
+		// not on this goroutine: the load's owner gave up, and the executor is user code
+		go a.submit(a.successor)
+	}
 }
 
 // authoritative reports whether the result of c may be written over prev, the key's entry when
@@ -450,7 +476,7 @@ func (g *group[K, V]) authoritative(c *call[K, V], prev previous[K, V], nowNano 
 // node base that the refresh was requested for. A refresh of an absent key (base == nil) also
 // matches an expired node, which the request did not see. A base that has expired since the
 // request is absent, so there is nothing left to refresh.
-func isRefreshBase[K comparable, V any](base, current node.Node[K, V], nowNano int64) bool {
+func isRefreshBase(base, current node.Node, nowNano int64) bool {
 	if base != nil {
 		return current != nil && current == base && !current.HasExpired(nowNano)
 	}
@@ -458,9 +484,10 @@ func isRefreshBase[K comparable, V any](base, current node.Node[K, V], nowNano i
 }
 
 // submitRefresh submits a refresh task that finishes the calls in owned, which the caller
-// registered. If the executor panics, the calls are finished here with the panic as their error:
-// left registered, they would block every later load of their keys. The task is then abandoned,
-// so that an executor that scheduled it before panicking does not finish the calls again.
+// registered. If the executor panics or calls runtime.Goexit, the calls are finished here with
+// the panic or errRefreshExited as their error: left registered, they would block every later
+// load of their keys. The task is then abandoned, so that an executor that scheduled it before
+// failing does not finish the calls again.
 func (g *group[K, V]) submitRefresh(owned []*call[K, V], task func()) {
 	const (
 		submitted = iota
@@ -468,20 +495,19 @@ func (g *group[K, V]) submitRefresh(owned []*call[K, V], task func()) {
 		abandoned
 	)
 	var state atomic.Int32
+	returned := false
 	defer func() {
-		r := recover()
-		if r == nil {
+		if returned {
 			return
 		}
+		// recover returns nil during runtime.Goexit, which goes on after this function.
+		r := recover()
 		if state.CompareAndSwap(submitted, abandoned) {
-			err := xruntime.NewPanicError(r)
-			for _, cl := range owned {
-				cl.err = err
-				g.deleteCall(cl)
-				cl.cancel()
-			}
+			g.abandon(owned, r)
 		}
-		panic(r)
+		if r != nil {
+			panic(r)
+		}
 	}()
 	g.executor(func() {
 		if !state.CompareAndSwap(submitted, started) {
@@ -489,6 +515,57 @@ func (g *group[K, V]) submitRefresh(owned []*call[K, V], task func()) {
 		}
 		task()
 	})
+	returned = true
+}
+
+// Capture one stack for all calls abandoned by the same panic. A nil result denotes Goexit.
+func abandonmentError(r any) error {
+	if r == nil {
+		return nil
+	}
+	return xruntime.NewPanicError(r)
+}
+
+// abandon finishes the calls in owned, which the caller registered and will not run, with the
+// panic r as their error, or errRefreshExited/errLoadAbandoned if r is nil (runtime.Goexit). A
+// refresh of a live value is refused, as a failed one is (see commitCall): a Get that joined it
+// after missing the key takes the value the key keeps. No task runs these calls, so commitCall
+// never does either, and waiters read refused only after done is closed.
+func (g *group[K, V]) abandon(owned []*call[K, V], r any) {
+	panicErr := abandonmentError(r)
+	for _, cl := range owned {
+		g.abandonCall(cl, panicErr)
+	}
+}
+
+func (g *group[K, V]) abandonCall(cl *call[K, V], panicErr error) {
+	err := panicErr
+	if err == nil {
+		if cl.isRefresh {
+			err = errRefreshExited
+		} else {
+			err = errLoadAbandoned
+		}
+	}
+	cl.err = err
+	cl.refused = cl.base != nil
+	g.deleteCall(cl)
+	cl.cancel()
+}
+
+// succeed registers a refresh of c's key, which has no live value, in place of c, a load that
+// is still registered, and returns it. It is called by commitCall under the key's bucket lock in
+// the cache's hash table, which a write or an invalidation of the key holds to cancel its calls:
+// the refresh starts from the state the load found, and every change after it cancels the
+// refresh, as it would have cancelled the load. finish then leaves the refresh registered, since
+// it deletes only c, and has it submitted (see loadAgain).
+func (g *group[K, V]) succeed(c *call[K, V]) *call[K, V] {
+	s := newCall[K, V](c.key, true, nil)
+	g.calls.Compute(c.key, func(*call[K, V]) *call[K, V] {
+		// c is the registered call: commitCall has checked it (authoritative)
+		return s
+	})
+	return s
 }
 
 func (g *group[K, V]) deleteCall(c *call[K, V]) (deleted bool) {
@@ -561,5 +638,5 @@ func (g *group[K, V]) deleteOnRemoval(key K) {
 }
 
 func droppedOnRemoval[K comparable, V any](c *call[K, V]) bool {
-	return (c.isRefresh && c.base != nil) || c.committed
+	return (c.isRefresh && c.base != nil) || c.committed.Load()
 }

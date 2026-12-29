@@ -16,6 +16,7 @@ package otter
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"runtime"
 	"slices"
@@ -35,7 +36,7 @@ const (
 	unreachable = math.MaxUint32
 )
 
-func firstBeforeAccess(c *Cache[int, int]) node.Node[int, int] {
+func firstBeforeAccess(c *Cache[int, int]) node.Node {
 	return c.cache.evictionPolicy.probation.Head()
 }
 
@@ -49,8 +50,8 @@ func updateRecency(t *testing.T, c *Cache[int, int], isRead bool, fn func()) {
 		require.NotEqual(t, first, c.cache.evictionPolicy.probation.Head())
 		require.Equal(t, first, c.cache.evictionPolicy.protected.Tail())
 	} else {
-		require.NotEqual(t, first.Key(), c.cache.evictionPolicy.probation.Head().Key())
-		require.Equal(t, first.Key(), c.cache.evictionPolicy.protected.Tail().Key())
+		require.NotEqual(t, c.cache.nodeManager.Key(first), c.cache.nodeManager.Key(c.cache.evictionPolicy.probation.Head()))
+		require.Equal(t, c.cache.nodeManager.Key(first), c.cache.nodeManager.Key(c.cache.evictionPolicy.protected.Tail()))
 	}
 }
 
@@ -234,7 +235,7 @@ func TestCache_Eviction(t *testing.T) {
 		expected := make([]int, 0, maximum)
 		h := c.cache.evictionPolicy.window.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 		c.cache.evictionPolicy.windowMaximum = 0
@@ -244,7 +245,7 @@ func TestCache_Eviction(t *testing.T) {
 		actual := make([]int, 0, maximum)
 		h = c.cache.evictionPolicy.probation.Head()
 		for h != nil {
-			actual = append(actual, h.Key())
+			actual = append(actual, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 
@@ -281,12 +282,12 @@ func TestCache_Eviction(t *testing.T) {
 		expected := make([]int, 0, maximum)
 		h := c.cache.evictionPolicy.probation.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 		h = c.cache.evictionPolicy.protected.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 		c.SetMaximum(0)
@@ -328,7 +329,7 @@ func TestCache_Eviction(t *testing.T) {
 		expected := make([]int, 0, maximum)
 		h := c.cache.evictionPolicy.window.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 
@@ -373,7 +374,7 @@ func TestCache_Eviction(t *testing.T) {
 		expected := make([]int, 0, maximum)
 		h := c.cache.evictionPolicy.window.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 
@@ -424,17 +425,17 @@ func TestCache_Eviction(t *testing.T) {
 		expected := make([]int, 0, maximum)
 		h := e.window.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 		h = e.probation.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 		h = e.protected.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 
@@ -478,17 +479,17 @@ func TestCache_Eviction(t *testing.T) {
 		expected := make([]int, 0, maximum)
 		h := e.window.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 		h = e.probation.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 		h = e.protected.Head()
 		for h != nil {
-			expected = append(expected, h.Key())
+			expected = append(expected, c.cache.nodeManager.Key(h))
 			h = h.Next()
 		}
 
@@ -525,7 +526,7 @@ func TestCache_Eviction(t *testing.T) {
 
 		c.cache.evictionMutex.Lock()
 		expected := e.window.Head()
-		key := expected.Key()
+		key := c.cache.nodeManager.Key(expected)
 
 		done := make(chan struct{})
 		go func() {
@@ -575,7 +576,7 @@ func TestCache_Eviction(t *testing.T) {
 
 		c.cache.evictionMutex.Lock()
 		expected := e.probation.Head()
-		key := expected.Key()
+		key := c.cache.nodeManager.Key(expected)
 
 		done := make(chan struct{})
 		go func() {
@@ -633,7 +634,7 @@ func TestCache_Eviction(t *testing.T) {
 		c.SetMaximum(0)
 		c.cache.evictNodes()
 
-		require.True(t, c.has(candidate.Key()))
+		require.True(t, c.has(c.cache.nodeManager.Key(candidate)))
 		require.Equal(t, uint64(0), c.WeightedSize())
 		require.Equal(t, uint64(0), c.GetMaximum())
 	})
@@ -722,7 +723,7 @@ func TestCache_Eviction(t *testing.T) {
 
 		first := firstBeforeAccess(c)
 		updateRecency(t, c, true, func() {
-			require.True(t, c.has(first.Key()))
+			require.True(t, c.has(c.cache.nodeManager.Key(first)))
 		})
 	})
 	t.Run("updateRecency_onSetIfAbsent", func(t *testing.T) {
@@ -752,9 +753,9 @@ func TestCache_Eviction(t *testing.T) {
 
 		first := firstBeforeAccess(c)
 		updateRecency(t, c, false, func() {
-			v, ok := c.SetIfAbsent(first.Key(), first.Value()+1)
+			v, ok := c.SetIfAbsent(c.cache.nodeManager.Key(first), c.cache.nodeManager.Value(first)+1)
 			require.False(t, ok)
-			require.Equal(t, first.Value(), v)
+			require.Equal(t, c.cache.nodeManager.Value(first), v)
 		})
 	})
 	t.Run("updateRecency_onSet", func(t *testing.T) {
@@ -784,9 +785,9 @@ func TestCache_Eviction(t *testing.T) {
 
 		first := firstBeforeAccess(c)
 		// capture before Set: the node may be updated in place
-		firstValue := first.Value()
+		firstValue := c.cache.nodeManager.Value(first)
 		updateRecency(t, c, false, func() {
-			v, ok := c.Set(first.Key(), firstValue+1)
+			v, ok := c.Set(c.cache.nodeManager.Key(first), firstValue+1)
 			require.False(t, ok)
 			require.Equal(t, firstValue, v)
 		})
@@ -1008,12 +1009,10 @@ func TestCache_CornerCases(t *testing.T) {
 	t.Run("invalidTask", func(t *testing.T) {
 		t.Parallel()
 
-		c := &Cache[int, int]{
-			cache: &cache[int, int]{},
-		}
+		c := Must(&Options[int, int]{MaximumSize: 10})
 
-		require.Panics(t, func() {
-			c.cache.runTask(&task[int, int]{
+		require.PanicsWithValue(t, "Invalid task type: 0", func() {
+			c.cache.runTask(&task{
 				writeReason: unknownReason,
 			})
 		})
@@ -1037,15 +1036,6 @@ func TestCache_CornerCases(t *testing.T) {
 		})
 
 		require.Equal(t, int64(0), c.cache.statsClock.NowNano())
-	})
-	t.Run("expiredNode", func(t *testing.T) {
-		t.Parallel()
-
-		nm := node.NewManager[int, int](node.Config{
-			WithExpiration: true,
-		})
-		n := nm.Create(1, 2, 5, 0, 1)
-		require.Equal(t, CauseExpiration, getCause(n, 6, CauseReplacement))
 	})
 	t.Run("getExpired", func(t *testing.T) {
 		t.Parallel()
@@ -1205,7 +1195,7 @@ func TestCache_Scheduler(t *testing.T) {
 
 		c.cache.drainStatus.Store(processingToIdle)
 		for i := uint32(0); i < maxWriteBufferSize; i++ {
-			c.cache.writeBuffer.TryPush(&task[int, int]{writeReason: addReason})
+			c.cache.writeBuffer.TryPush(&task{writeReason: addReason})
 		}
 
 		c.cache.afterWriteTask(nil)
@@ -1638,6 +1628,151 @@ func TestCache_ReadsReplayedAroundWrites(t *testing.T) {
 	})
 }
 
+// causeRecorder is a stats.Counter that also counts evictions and their weight by cause.
+type causeRecorder struct {
+	*stats.Counter
+	mu      sync.Mutex
+	counts  map[DeletionCause]int
+	weights map[DeletionCause]uint64
+}
+
+func newCauseRecorder() *causeRecorder {
+	return &causeRecorder{
+		Counter: stats.NewCounter(),
+		counts:  make(map[DeletionCause]int),
+		weights: make(map[DeletionCause]uint64),
+	}
+}
+
+func (r *causeRecorder) add(cause DeletionCause, weight uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.counts[cause]++
+	r.weights[cause] += uint64(weight)
+}
+
+func (r *causeRecorder) RecordOverflow(weight uint32) { r.add(CauseOverflow, weight) }
+
+func (r *causeRecorder) RecordExpiration(weight uint32) { r.add(CauseExpiration, weight) }
+
+// A recorder that implements stats.EvictionCauseRecorder is given the cause of every eviction,
+// whichever path removes the entry, and RecordEviction still counts all of them.
+func TestCache_EvictionCauseRecorder(t *testing.T) {
+	t.Parallel()
+
+	weigher := func(_, v int) uint32 { return uint32(v%3 + 1) }
+	for _, tt := range []struct {
+		name string
+		run  func(c *Cache[int, int], clk *nonTickingClock)
+		// the cause that run must lead to, or zero if it must not evict
+		cause DeletionCause
+	}{
+		{"overflow", func(c *Cache[int, int], _ *nonTickingClock) {
+			for i := range 30 {
+				c.Set(i, i)
+			}
+			c.CleanUp()
+		}, CauseOverflow},
+		{"expiration/timerWheel", func(c *Cache[int, int], clk *nonTickingClock) {
+			for i := range 5 {
+				c.Set(i, i)
+			}
+			clk.Sleep(2 * time.Minute)
+			c.CleanUp()
+		}, CauseExpiration},
+		{"expiration/set", func(c *Cache[int, int], clk *nonTickingClock) {
+			c.Set(1, 1)
+			clk.Sleep(2 * time.Minute)
+			c.Set(1, 2)
+		}, CauseExpiration},
+		{"expiration/compute", func(c *Cache[int, int], clk *nonTickingClock) {
+			c.Set(1, 1)
+			clk.Sleep(2 * time.Minute)
+			c.Compute(1, func(int, bool) (int, ComputeOp) { return 0, CancelOp })
+		}, CauseExpiration},
+		{"expiration/forSize", func(c *Cache[int, int], clk *nonTickingClock) {
+			for i := range 5 {
+				c.Set(i, i)
+			}
+			c.CleanUp()
+			clk.Sleep(time.Minute - time.Millisecond)
+			c.CleanUp()
+			// expired, but the timer wheel's tick has not been reached yet
+			clk.Sleep(2 * time.Millisecond)
+			for i := 5; i < 30; i++ {
+				c.Set(i, i)
+			}
+			c.CleanUp()
+		}, CauseExpiration},
+		{"expiration/invalidate", func(c *Cache[int, int], clk *nonTickingClock) {
+			c.Set(1, 1)
+			clk.Sleep(2 * time.Minute)
+			c.Invalidate(1)
+		}, CauseExpiration},
+		{"expiration/invalidateAll", func(c *Cache[int, int], clk *nonTickingClock) {
+			for i := range 5 {
+				c.Set(i, i)
+			}
+			clk.Sleep(2 * time.Minute)
+			c.InvalidateAll()
+		}, CauseExpiration},
+		{"manual", func(c *Cache[int, int], _ *nonTickingClock) {
+			c.Set(1, 1)
+			c.Set(1, 2)
+			c.Invalidate(1)
+		}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				mu      sync.Mutex
+				counts  = make(map[DeletionCause]int)
+				weights = make(map[DeletionCause]uint64)
+			)
+			rec := newCauseRecorder()
+			clk := newNonTickingClock()
+			c := Must(&Options[int, int]{
+				MaximumWeight:    20,
+				Weigher:          weigher,
+				ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+				Clock:            clk,
+				StatsRecorder:    rec,
+				Executor:         syncExecutor,
+				OnDeletion: func(e DeletionEvent[int, int]) {
+					if !e.WasEvicted() {
+						return
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					counts[e.Cause]++
+					weights[e.Cause] += uint64(weigher(e.Key, e.Value))
+				},
+			})
+			tt.run(c, clk)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if tt.cause == 0 {
+				require.Empty(t, counts)
+			} else {
+				require.Positive(t, counts[tt.cause], "nothing was removed with %v", tt.cause)
+			}
+			require.Equal(t, counts, rec.counts)
+			require.Equal(t, weights, rec.weights)
+			var total, totalWeight uint64
+			for cause, n := range counts {
+				total += uint64(n)
+				totalWeight += weights[cause]
+			}
+			s := rec.Snapshot()
+			require.Equal(t, total, s.Evictions)
+			require.Equal(t, totalWeight, s.EvictionWeight)
+			validateCache(t, c)
+		})
+	}
+}
+
 // An entry that has expired, but that the timer wheel has not reached yet, is reported as expired
 // when it is evicted for size, as every other path reports it.
 func TestCache_SizeEvictionOfExpiredEntryReportsExpiration(t *testing.T) {
@@ -1788,6 +1923,117 @@ func TestCache_ScheduleDrainBuffersDoesNotAllocate(t *testing.T) {
 	})
 	require.Zero(t, allocs)
 	require.Equal(t, idle, c.cache.drainStatus.Load())
+}
+
+// Writers that run while Hottest, Coldest, InvalidateAll or a warm-up holds evictionMutex cannot
+// take it and leave a drain required. The holder schedules it after the unlock, so an idle
+// cache goes back to its maximum.
+func TestCache_LockHoldersScheduleRequiredDrain(t *testing.T) {
+	t.Parallel()
+
+	const maximum = 100
+	newFullCache := func(opts *Options[int, int]) *Cache[int, int] {
+		opts.MaximumSize = maximum
+		c := Must(opts)
+		for i := 0; i < maximum; i++ {
+			c.Set(i, i)
+		}
+		// Waits out the drains that the writes started: a late one would drain the writes made
+		// during the hold.
+		c.CleanUp()
+		time.Sleep(50 * time.Millisecond)
+		c.CleanUp()
+		return c
+	}
+	writeMore := func(c *Cache[int, int]) {
+		for i := maximum; i < maximum+50; i++ {
+			c.Set(i, i)
+		}
+	}
+	backToMaximum := func(t *testing.T, c *Cache[int, int]) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return c.EstimatedSize() <= maximum && c.cache.drainStatus.Load() == idle
+		}, time.Second, 5*time.Millisecond, "the idle cache stays above its maximum: size=%d", c.EstimatedSize())
+	}
+
+	for _, hottest := range []bool{true, false} {
+		t.Run(fmt.Sprintf("hottest=%v", hottest), func(t *testing.T) {
+			t.Parallel()
+
+			c := newFullCache(&Options[int, int]{})
+			seq := c.Coldest()
+			if hottest {
+				seq = c.Hottest()
+			}
+			for range seq {
+				writeMore(c)
+				break
+			}
+			backToMaximum(t, c)
+		})
+	}
+
+	t.Run("InvalidateAll", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			c       *Cache[int, int]
+			fired   atomic.Bool
+			blocked atomic.Bool
+		)
+		c = newFullCache(&Options[int, int]{
+			// keeps the writes out of the bucket locked for the notification
+			InitialCapacity: 1 << 16,
+			// runs while InvalidateAll holds evictionMutex
+			OnAtomicDeletion: func(e DeletionEvent[int, int]) {
+				if e.Cause != CauseInvalidation || !fired.CompareAndSwap(false, true) {
+					return
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					for i := 1000; i < 1000+2*maximum; i++ {
+						c.Set(i, i)
+					}
+				}()
+				select {
+				case <-done:
+				case <-time.After(300 * time.Millisecond):
+					blocked.Store(true)
+				}
+			},
+		})
+		c.InvalidateAll()
+		if blocked.Load() {
+			t.Skip("a write shared the bucket of an invalidated key")
+		}
+		backToMaximum(t, c)
+	})
+
+	t.Run("warm-up", func(t *testing.T) {
+		t.Parallel()
+
+		c := newFullCache(&Options[int, int]{})
+		warmed := make(chan struct{})
+		go func() {
+			defer close(warmed)
+			// many reads keep the lock held for a while
+			warmUp(c, []warmKey[int]{{key: 0, reads: 3_000_000}})
+		}()
+		// the cache is idle, so only the warm-up holds the lock
+		for c.cache.evictionMutex.TryLock() {
+			c.cache.evictionMutex.Unlock()
+			runtime.Gosched()
+		}
+		writeMore(c)
+		if c.cache.evictionMutex.TryLock() {
+			c.cache.evictionMutex.Unlock()
+			t.Skip("the warm-up ended before the writes")
+		}
+		<-warmed
+		backToMaximum(t, c)
+	})
 }
 
 // A scheduler that resumes late must not release the lock of the next schedule: if the next
@@ -1985,4 +2231,75 @@ func testReadExtendsDeadline[V any](t *testing.T, v V) {
 	entry, ok := c.GetEntryQuietly(1)
 	require.True(t, ok)
 	require.Equal(t, time.Minute, entry.ExpiresAfter(), "the read did not extend the deadline")
+}
+
+func TestCache_ReplayBufferedReplacement(t *testing.T) {
+	t.Parallel()
+
+	// A string starts inline. Its first update replaces the node with a boxed
+	// one before maintenance has seen either node.
+	c := Must(&Options[int, string]{
+		MaximumSize: 10,
+		Executor:    func(func()) {},
+	})
+	c.Set(1, "old")
+	c.Set(1, "new")
+	c.Set(2, "removed")
+	c.Invalidate(2)
+	runtime.GC()
+	c.CleanUp()
+
+	value, ok := c.GetIfPresent(1)
+	require.True(t, ok)
+	require.Equal(t, "new", value)
+	require.Equal(t, 1, c.EstimatedSize())
+	validateCache(t, c)
+}
+
+// GetIfPresent never starts a refresh. Only expiration needs the current time.
+func TestGetIfPresent_ClockOnlyForExpiration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		maximum int
+		expiry  bool
+	}{
+		{0, false},
+		{10, false},
+		{0, true},
+		{10, true},
+	} {
+		t.Run(fmt.Sprintf("maximum=%d/expiry=%t", tc.maximum, tc.expiry), func(t *testing.T) {
+			t.Parallel()
+
+			clock := &countingClock{nonTickingClock: newNonTickingClock()}
+			opts := &Options[int, int]{
+				MaximumSize:       tc.maximum,
+				Clock:             clock,
+				RefreshCalculator: RefreshWriting[int, int](time.Second),
+				Executor:          func(f func()) { f() },
+			}
+			if tc.expiry {
+				opts.ExpiryCalculator = ExpiryWriting[int, int](2 * time.Second)
+			}
+			c := Must(opts)
+			defer c.StopAllGoroutines()
+			c.Set(1, 42)
+			clock.Sleep(time.Second)
+			before := clock.calls.Load()
+			v, ok := c.GetIfPresent(1)
+			require.True(t, ok)
+			require.Equal(t, 42, v)
+			v, ok = c.GetIfPresent(2)
+			require.False(t, ok)
+			require.Zero(t, v)
+			if !tc.expiry {
+				require.Equal(t, before, clock.calls.Load())
+				return
+			}
+			clock.Sleep(time.Second)
+			v, ok = c.GetIfPresent(1)
+			require.False(t, ok)
+			require.Zero(t, v)
+		})
+	}
 }

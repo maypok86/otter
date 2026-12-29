@@ -15,7 +15,6 @@
 package otter
 
 import (
-	"math"
 	"math/bits"
 	"sync/atomic"
 
@@ -78,20 +77,21 @@ func (s *sketch[K]) frequency(k K) uint64 {
 		return 0
 	}
 
-	frequency := uint64(math.MaxUint64)
 	blockHash := s.hash(k)
-	counterHash := rehash(blockHash)
+	h := rehash(blockHash)
 	block := (blockHash & s.blockMask) << 3
-	for i := uint64(0); i < 4; i++ {
-		h := counterHash >> (i << 3)
-		index := (h >> 1) & 15
-		offset := h & 1
-		slot := block + offset + (i << 1)
-		count := (s.table[slot] >> (index << 2)) & 0xf
-		frequency = min(frequency, count)
-	}
+	// As in increment, each byte selects a word and a counter in one pair.
+	t := (*[8]uint64)(s.table[block:])
+	return min(
+		counterAt(t[h&1], h),
+		counterAt(t[2+(h>>8&1)], h>>8),
+		counterAt(t[4+(h>>16&1)], h>>16),
+		counterAt(t[6+(h>>24&1)], h>>24),
+	)
+}
 
-	return frequency
+func counterAt(word, h uint64) uint64 {
+	return (word >> (((h >> 1) & 15) << 2)) & 15
 }
 
 func (s *sketch[K]) increment(k K) {

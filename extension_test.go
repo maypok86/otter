@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math/rand/v2"
 	"slices"
 	"sync/atomic"
@@ -309,6 +310,53 @@ func TestCache_Hottest(t *testing.T) {
 	})
 }
 
+// Without a size bound, Hottest and Coldest iterate over the entries as All does, and stop when
+// the loop body does.
+func TestCache_EvictionOrderWithoutBound(t *testing.T) {
+	t.Parallel()
+
+	c := Must(&Options[int, int]{})
+	for i := range 10 {
+		c.Set(i, i)
+	}
+	for _, seq := range []iter.Seq[Entry[int, int]]{c.Hottest(), c.Coldest()} {
+		n := 0
+		for range seq {
+			n++
+			break
+		}
+		require.Equal(t, 1, n)
+	}
+}
+
+// Hottest and Coldest hold the eviction lock, so maintenance cannot remove an entry that expires
+// while they iterate. They skip it themselves: the loop body sees only live entries.
+func TestCache_EvictionOrderSkipsEntriesExpiredDuringIt(t *testing.T) {
+	t.Parallel()
+
+	for _, hottest := range []bool{true, false} {
+		clock := newNonTickingClock()
+		c := Must(&Options[int, int]{
+			MaximumSize:      10,
+			ExpiryCalculator: ExpiryWriting[int, int](time.Minute),
+			Clock:            clock,
+		})
+		for i := range 5 {
+			c.Set(i, i)
+		}
+		seq := c.Coldest()
+		if hottest {
+			seq = c.Hottest()
+		}
+		seen := 0
+		for range seq {
+			seen++
+			clock.Sleep(time.Minute)
+		}
+		require.Equal(t, 1, seen, "hottest=%v", hottest)
+	}
+}
+
 // Hottest and Coldest merge the window and probation queues by frequency: Coldest takes the less
 // frequent head first and Hottest the more frequent one. The merge used to go the other way.
 func TestCache_EvictionOrderMergesByFrequency(t *testing.T) {
@@ -330,14 +378,14 @@ func TestCache_EvictionOrderMergesByFrequency(t *testing.T) {
 
 	// merge takes the head of first while firstWins says it goes before the head of second, and
 	// the head of second otherwise.
-	merge := func(first, second []node.Node[int, int], firstWins func(a, b node.Node[int, int]) bool) []int {
+	merge := func(first, second []node.Node, firstWins func(a, b node.Node) bool) []int {
 		keys := make([]int, 0, len(first)+len(second))
 		for len(first) > 0 || len(second) > 0 {
 			if len(second) == 0 || (len(first) > 0 && firstWins(first[0], second[0])) {
-				keys = append(keys, first[0].Key())
+				keys = append(keys, c.cache.nodeManager.Key(first[0]))
 				first = first[1:]
 			} else {
-				keys = append(keys, second[0].Key())
+				keys = append(keys, c.cache.nodeManager.Key(second[0]))
 				second = second[1:]
 			}
 		}
@@ -348,13 +396,13 @@ func TestCache_EvictionOrderMergesByFrequency(t *testing.T) {
 		c.cache.evictionMutex.Lock()
 		defer c.cache.evictionMutex.Unlock()
 		p := c.cache.evictionPolicy
-		freq := func(n node.Node[int, int]) uint64 {
-			return p.sketch.frequency(n.Key())
+		freq := func(n node.Node) uint64 {
+			return p.sketch.frequency(c.cache.nodeManager.Key(n))
 		}
-		keysOf := func(s []node.Node[int, int]) []int {
+		keysOf := func(s []node.Node) []int {
 			keys := make([]int, 0, len(s))
 			for _, n := range s {
-				keys = append(keys, n.Key())
+				keys = append(keys, c.cache.nodeManager.Key(n))
 			}
 			return keys
 		}
@@ -362,7 +410,7 @@ func TestCache_EvictionOrderMergesByFrequency(t *testing.T) {
 		probation := slices.Collect(p.probation.All())
 		protected := slices.Collect(p.protected.All())
 
-		wantColdest = merge(window, probation, func(w, pr node.Node[int, int]) bool {
+		wantColdest = merge(window, probation, func(w, pr node.Node) bool {
 			return freq(w) <= freq(pr)
 		})
 		wantColdest = append(wantColdest, keysOf(protected)...)
@@ -371,7 +419,7 @@ func TestCache_EvictionOrderMergesByFrequency(t *testing.T) {
 		slices.Reverse(probation)
 		slices.Reverse(protected)
 		wantHottest = keysOf(protected)
-		wantHottest = append(wantHottest, merge(probation, window, func(pr, w node.Node[int, int]) bool {
+		wantHottest = append(wantHottest, merge(probation, window, func(pr, w node.Node) bool {
 			return freq(pr) >= freq(w)
 		})...)
 	}()

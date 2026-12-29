@@ -41,8 +41,9 @@ Check that each pair still exists and add new ones (a new API, a new node varian
 Compare return values, hit/miss stats, listener events, deadlines and refresh times.
 
 **Group C: write paths that should be indistinguishable**
-- C1: update in place vs replacement of an inline node vs resurrection of an expired node
-  (`atomicSet`): events, causes, weight accounting, deadlines, refresh scheduling
+- C1: update in place vs replacement of an inline node vs replacement of an expired node or of
+  one whose deadline moves earlier (`atomicSet`): events, causes, weight accounting,
+  deadlines, refresh scheduling
 - C2: `set` vs `doCompute` vs `commitCall` (load or refresh completion), each calling
   `atomicSet`: what each passes in, what each does after the lock
 - C3: `afterWrite` vs `afterDelete` vs `removeNode` (maintenance): which events reach
@@ -56,9 +57,12 @@ Compare return values, hit/miss stats, listener events, deadlines and refresh ti
   entry
 
 **Group E: storage variants**
-- E1: node variants `Inline`, `Boxed`, `P`, `U64`, `Empty` and the stateless types: for every
-  `Node` method emitted by `cmd/generator`, the same semantics across variants and feature
-  sets (read the emitter and the generated output)
+- E1: node variants `Inline`, `Boxed`, `P`, `U64`, `Empty` and the stateless types: the same
+  semantics across variants and feature sets for the `Manager` accessors (`Key`, `Value`,
+  `SetValue`, `ValueAndIdentity`, `storeValue`), the layouts and their offsets (`alloc*`,
+  `layout*`, `valueOffsets`), the link offsets (`Kind.LinksOffset`, `Kind.ExpLinksOffset`),
+  `CanSetValue`, and the header-only sentinels
+  (`Kind.NewSentinel`); read the emitter in `cmd/generator` and the generated output
 - E2: a cache with maintenance vs one without (no size, weight or expiration): the same public
   results for the same calls
 
