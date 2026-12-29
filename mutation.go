@@ -198,8 +198,15 @@ func (c *cache[K, V]) afterWrite(m mutation[K, V], onExecutor bool) {
 func (c *cache[K, V]) afterWritePolicies(m mutation[K, V]) {
 	n, old := m.next, m.node
 	// The read that started a refresh was the request's access, so its completion is not another
-	// one.
-	quiet := m.from == fromRefresh
+	// one. A write over an expired entry is the caller's miss, not a hit; only the eviction policy
+	// tells the two apart.
+	access := accessHit
+	switch {
+	case m.from == fromRefresh:
+		access = accessQuiet
+	case m.cause == CauseExpiration && c.withEviction:
+		access = accessReload
+	}
 	switch {
 	case m.inPlace:
 		// Updated in place: the policies observe an access through the lossy read buffer, and a
@@ -210,14 +217,14 @@ func (c *cache[K, V]) afterWritePolicies(m mutation[K, V]) {
 		if m.reconcile {
 			c.afterWriteTask(newTask(n, nil, reconcileReason))
 		}
-		if !quiet {
+		if access == accessHit {
 			c.afterRead(n, false)
 		}
 	case old == nil:
 		c.afterWriteTask(newTask(n, nil, addReason))
 	default:
 		t := newTask(n, old, updateReason)
-		t.quiet = quiet
+		t.access = access
 		c.afterWriteTask(t)
 	}
 }

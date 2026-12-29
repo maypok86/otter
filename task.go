@@ -35,7 +35,6 @@ type task struct {
 	n           unsafe.Pointer
 	old         unsafe.Pointer
 	writeReason reason
-	// quiet reports an update that is not an access: the completion of a refresh, whose
-	// request was counted by the read that started it.
-	quiet bool
+	// access is how the eviction policy observes an update.
+	access accessKind
 }

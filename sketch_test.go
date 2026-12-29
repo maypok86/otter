@@ -47,10 +47,22 @@ func TestSketch_Basic(t *testing.T) {
 			name: "ensureCapacity_smaller",
 			do: func(t *testing.T, s *sketch[int]) {
 				size := uint64(len(s.table))
+				s.size = 10*size - 1
 				s.ensureCapacity(size / 2)
 				require.Len(t, s.table, int(size))
-				require.Equal(t, 10*size, s.sampleSize)
-				require.Equal(t, (size>>3)-1, s.blockMask)
+				// the table is kept, but the sample follows the smaller maximum
+				require.Equal(t, 10*(size/2), s.sampleSize)
+				require.Equal(t, s.sampleSize-1, s.size)
+				require.Equal(t, bits.LeadingZeros64((size>>3)-1), s.blockShift)
+			},
+		},
+		{
+			name:          "ensureCapacity_minimum",
+			withoutEnsure: true,
+			do: func(t *testing.T, s *sketch[int]) {
+				s.ensureCapacity(1)
+				require.Len(t, s.table, minSketchSize)
+				require.Equal(t, uint64(10*minSketchSize), s.sampleSize)
 			},
 		},
 		{
@@ -60,7 +72,7 @@ func TestSketch_Basic(t *testing.T) {
 				s.ensureCapacity(size * 2)
 				require.Len(t, s.table, 2*int(size))
 				require.Equal(t, 10*2*size, s.sampleSize)
-				require.Equal(t, ((2*size)>>3)-1, s.blockMask)
+				require.Equal(t, bits.LeadingZeros64(((2*size)>>3)-1), s.blockShift)
 			},
 		},
 		{
@@ -188,6 +200,32 @@ func TestSketch_HeavyHitters(t *testing.T) {
 	}
 }
 
+// A lower maximum cuts the sample of a table filled at the old pace, which can hold more odd
+// counters than four times the cut size. The counters must keep aging after the first reset.
+func TestSketch_ResetAfterShrink(t *testing.T) {
+	t.Parallel()
+
+	s := newSketch[int]()
+	s.ensureCapacity(1 << 16)
+	for i := range 40 << 16 {
+		s.increment(i)
+	}
+
+	s.ensureCapacity(1000)
+	resets := 0
+	maxSize := uint64(0)
+	for i := range 1 << 20 {
+		before := s.size
+		s.increment(i)
+		if s.size < before {
+			resets++
+		}
+		maxSize = max(maxSize, s.size)
+	}
+	require.Greater(t, resets, 1)
+	require.Less(t, maxSize, s.sampleSize)
+}
+
 func TestSketch_FrequencyMatchesCounters(t *testing.T) {
 	t.Parallel()
 
@@ -200,7 +238,9 @@ func TestSketch_FrequencyMatchesCounters(t *testing.T) {
 	}
 	for key := range 4096 {
 		hash := s.hash(key)
-		block := (hash & s.blockMask) << 3
+		// Scale the hash to the number of blocks independently of the stored shift.
+		index, _ := bits.Mul64(hash, uint64(len(s.table)/8))
+		block := index * 8
 		h := rehash(hash)
 		want := uint64(15)
 		for row := range uint64(4) {

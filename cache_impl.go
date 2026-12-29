@@ -2366,11 +2366,11 @@ func (c *cache[K, V]) runTask(t *task) {
 			c.timerWheel.Schedule(n)
 		}
 		if c.withEviction {
-			c.evictionPolicy.update(n, old, t.quiet)
+			c.evictionPolicy.update(n, old, t.access)
 		}
 	case reconcileReason:
 		// A weight or an expiration time changed in place. Both are brought in line with the
-		// node's current state, so replaying the task late, twice or out of order is harmless.
+		// node's current state, so replaying it late or out of order is harmless.
 		if c.withEviction {
 			c.evictionPolicy.reweigh(n)
 		}

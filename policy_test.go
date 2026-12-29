@@ -104,7 +104,7 @@ func TestPolicy_OutOfOrderTasks(t *testing.T) {
 			n1.Retire()
 			n2.Retire()
 			p.makeDead(n2)
-			p.update(n2, n1, false)
+			p.update(n2, n1, accessHit)
 
 			requireAccounted(t, p)
 			require.True(t, n1.IsDead())
@@ -122,8 +122,8 @@ func TestPolicy_OutOfOrderTasks(t *testing.T) {
 		n3 := nm.Create(1, 3, 0, 0, 7)
 		n1.Retire()
 		n2.Retire()
-		p.update(n3, n2, false)
-		p.update(n2, n1, false)
+		p.update(n3, n2, accessHit)
+		p.update(n2, n1, accessHit)
 
 		requireAccounted(t, p, n3)
 		require.True(t, n1.IsDead())
@@ -136,7 +136,7 @@ func TestPolicy_OutOfOrderTasks(t *testing.T) {
 		n1 := nm.Create(1, 1, 0, 0, 3)
 		n2 := nm.Create(1, 2, 0, 0, 5)
 		n1.Retire()
-		p.update(n2, n1, false)
+		p.update(n2, n1, accessHit)
 		p.add(n1)
 
 		requireAccounted(t, p, n2)
@@ -292,8 +292,8 @@ func TestPolicy_SetMaximumSizeRestartsClimber(t *testing.T) {
 		}
 		p.evictNodes()
 		// what climb leaves when increaseWindow or decreaseWindow has not moved all of its quota
-		p.adjustment = adjustment
-		p.previousSampleHitRate = 0.9
+		p.climber.adjustment = adjustment
+		p.climber.sample.previousHitRate = 0.9
 
 		p.setMaximumSize(1000)
 		window, protected := p.windowMaximum, p.mainProtectedMaximum
@@ -302,7 +302,7 @@ func TestPolicy_SetMaximumSizeRestartsClimber(t *testing.T) {
 
 		require.Equal(t, window, p.windowMaximum, "adjustment %d", adjustment)
 		require.Equal(t, protected, p.mainProtectedMaximum, "adjustment %d", adjustment)
-		require.Zero(t, p.previousSampleHitRate, "adjustment %d", adjustment)
+		require.Zero(t, p.climber.sample.previousHitRate, "adjustment %d", adjustment)
 	}
 }
 
@@ -356,7 +356,7 @@ func TestPolicy_UpdateAboveTheMaximum(t *testing.T) {
 
 		n2 := nm.Create(1, 2, 0, 0, 1000)
 		n1.Retire()
-		p.update(n2, n1, false)
+		p.update(n2, n1, accessHit)
 
 		requireAccounted(t, p)
 		require.True(t, n1.IsDead(), queue)
@@ -364,9 +364,49 @@ func TestPolicy_UpdateAboveTheMaximum(t *testing.T) {
 	}
 }
 
-// Entries of zero weight are never victims: they free nothing. A probation queue that holds only
-// such entries, which decreaseWindow can move there or a writer can reweigh in place, leaves the
-// candidates without a victim, and the candidates are evicted instead.
+func TestPolicy_WeightUpdateStartsRecordingReads(t *testing.T) {
+	t.Parallel()
+
+	nm := node.NewManager[int, int](node.Config{WithWeight: true})
+	for _, inPlace := range []bool{false, true} {
+		p := newTestPolicy(nm, 100, removeAll)
+		hot := nm.Create(1, 1, 0, 0, 1)
+		n := nm.Create(2, 2, 0, 0, 0)
+		p.add(hot)
+		p.add(n)
+		require.True(t, p.sketch.isNotInitialized())
+		if inPlace {
+			n.SetWeight(49)
+			p.reweigh(n)
+		} else {
+			n.Retire()
+			p.update(nm.Create(2, 3, 0, 0, 49), n, accessQuiet)
+		}
+		require.Zero(t, p.sketch.frequency(2))
+		p.access(hot)
+		require.Equal(t, uint64(1), p.sketch.frequency(1))
+	}
+}
+
+func TestPolicy_DecreaseWindowSkipsZeroWeight(t *testing.T) {
+	t.Parallel()
+
+	nm := node.NewManager[int, int](node.Config{WithWeight: true})
+	p := newTestPolicy(nm, 1000, removeAll)
+	zero := nm.Create(1, 1, 0, 0, 0)
+	next := nm.Create(2, 2, 0, 0, 2)
+	p.add(zero)
+	p.add(next)
+	p.climber.adjustment = -2
+	p.decreaseWindow()
+	require.Equal(t, uint64(8), p.windowMaximum)
+	require.True(t, zero.InWindow())
+	require.True(t, next.InMainProbation())
+	requireAccounted(t, p, zero, next)
+}
+
+// A writer can reweigh every probation entry to zero. None can free space,
+// so the candidates are evicted instead.
 func TestPolicy_EvictsCandidatesWithoutVictims(t *testing.T) {
 	t.Parallel()
 
@@ -414,14 +454,14 @@ func TestPolicy_IncreaseWindowUpToTheProtectedMaximum(t *testing.T) {
 	require.Equal(t, uint64(1), p.windowMaximum)
 	require.Equal(t, uint64(79), p.mainProtectedMaximum)
 
-	p.adjustment = 1000
+	p.climber.adjustment = 1000
 	p.increaseWindow()
 	require.Equal(t, uint64(80), p.windowMaximum)
 	require.Zero(t, p.mainProtectedMaximum)
 	require.Equal(t, 80, p.window.Len())
 	require.Equal(t, uint64(80), p.windowWeightedSize)
 
-	p.adjustment = 10
+	p.climber.adjustment = 10
 	p.increaseWindow()
 	require.Equal(t, uint64(80), p.windowMaximum)
 	require.Zero(t, p.mainProtectedMaximum)
