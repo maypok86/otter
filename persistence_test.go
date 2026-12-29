@@ -454,3 +454,24 @@ func TestSaveCacheToFile_Errors(t *testing.T) {
 		require.ErrorContains(t, err, "otter: create file")
 	})
 }
+
+// A full cache can still hold zero-weight entries. Saving and loading must keep
+// them even when the entry that fills the cache comes first in eviction order.
+func TestLoadCacheFrom_ZeroWeightAtCapacity(t *testing.T) {
+	t.Parallel()
+
+	opts := Options[int, uint32]{
+		MaximumWeight: 10,
+		Weigher:       func(_ int, value uint32) uint32 { return value },
+	}
+	saved := Must(&opts)
+	for i := range 100 {
+		saved.Set(i, 0)
+	}
+	saved.Set(100, 10)
+	var buf bytes.Buffer
+	require.NoError(t, SaveCacheTo(saved, &buf))
+	loaded := Must(&opts)
+	require.NoError(t, LoadCacheFrom(loaded, &buf))
+	require.Equal(t, 101, loaded.EstimatedSize())
+}
