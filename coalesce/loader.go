@@ -99,9 +99,6 @@ type request[K comparable, V any] struct {
 	value V
 	found bool
 	err   error
-	// panicVal is the value the bulk loader panicked with. It is never nil for a panic: since
-	// Go 1.21, panic(nil) is recovered as a *runtime.PanicNilError.
-	panicVal any
 
 	// The fields below are guarded by Loader.mu.
 
@@ -119,6 +116,9 @@ type batch struct {
 	// Loader.mu.
 	live   int
 	cancel context.CancelFunc
+	// Published under Loader.mu before waking callers, so a cancellation racing with a
+	// panic either observes it or leaves before the batch checks for remaining callers.
+	panicVal any
 }
 
 // New creates a [Loader] that loads keys with bulkLoader, or returns an error if the options
@@ -205,8 +205,8 @@ func (l *Loader[K, V]) load(ctx context.Context, q *queue[K, V], key K, oldValue
 		l.leave(r)
 		return zeroValue[V](), err
 	}
-	if r.panicVal != nil {
-		panic(r.panicVal)
+	if r.batch.panicVal != nil {
+		panic(r.batch.panicVal)
 	}
 	if r.err != nil {
 		return zeroValue[V](), r.err
@@ -246,9 +246,10 @@ func (l *Loader[K, V]) bulkLoad(ctx context.Context, q *queue[K, V], keys []K, o
 	l.dispatch()
 	l.mu.Unlock()
 
-	for i, r := range requests {
+	for _, r := range requests {
 		if err := wait(ctx, r); err != nil {
-			l.leave(requests[i:]...)
+			// A batch we already waited for may have panicked.
+			l.leave(requests...)
 			return nil, err
 		}
 	}
@@ -259,8 +260,8 @@ func (l *Loader[K, V]) bulkLoad(ctx context.Context, q *queue[K, V], keys []K, o
 		failed map[*batch]struct{}
 	)
 	for _, r := range requests {
-		if r.panicVal != nil {
-			panic(r.panicVal)
+		if r.batch.panicVal != nil {
+			panic(r.batch.panicVal)
 		}
 		if r.err != nil {
 			// The keys of a failed batch share its error: report it once.
@@ -334,7 +335,11 @@ func (l *Loader[K, V]) leave(requests ...*request[K, V]) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	var panicVal any
 	for _, r := range requests {
+		if r.batch != nil && panicVal == nil {
+			panicVal = r.batch.panicVal
+		}
 		r.callers--
 		if r.callers > 0 {
 			continue
@@ -348,6 +353,9 @@ func (l *Loader[K, V]) leave(requests ...*request[K, V]) {
 		if r.batch.live == 0 {
 			r.batch.cancel()
 		}
+	}
+	if panicVal != nil {
+		panic(panicVal)
 	}
 }
 
@@ -500,10 +508,8 @@ func (l *Loader[K, V]) run(ctx context.Context, b *batch, isReload bool, request
 			// Taken here, while the stack still holds the frames of the panic.
 			panicErr = xruntime.NewPanicError(p)
 		}
-		for _, r := range requests {
-			if p != nil {
-				r.panicVal = p
-			} else if !returned {
+		if p == nil && !returned {
+			for _, r := range requests {
 				r.err = errLoaderExited
 			}
 		}
@@ -513,6 +519,7 @@ func (l *Loader[K, V]) run(ctx context.Context, b *batch, isReload bool, request
 		l.mu.Lock()
 		l.inFlight--
 		l.dispatch()
+		b.panicVal = p
 		unseen := p != nil && b.live == 0
 		l.mu.Unlock()
 

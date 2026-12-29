@@ -828,6 +828,27 @@ func TestLoader_BulkLoadErrors(t *testing.T) {
 	})
 }
 
+func TestLoader_BulkLoadPanicBeforeCancellation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tl := &testBulkLoader{fn: func(batchCtx context.Context, keys []int) (map[int]int, error) {
+		if keys[0] == 1 {
+			panic("first batch")
+		}
+		// With one batch in flight, the first panic is known before this cancellation.
+		cancel()
+		<-batchCtx.Done()
+		return nil, batchCtx.Err()
+	}}
+	l := Must[int, int](tl, &Options{MaxBatchSize: 1})
+	require.PanicsWithValue(t, "first batch", func() {
+		_, _ = l.BulkLoad(ctx, []int{1, 2})
+	})
+	waitFor(t, l.idle)
+}
+
 func TestLoader_BulkLoadContext(t *testing.T) {
 	t.Parallel()
 
