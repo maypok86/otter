@@ -171,34 +171,35 @@ func (p *policy[K]) add(n node.Node) {
 		// a new node is in the window
 		n.SetPolicyWeight(uint32(nodeWeight))
 		p.adjustAccounted(n, 0, nodeWeight)
-	}
-	if p.weightedSize >= p.maximum>>1 {
-		// Lazily initialize when close to the maximum
-		capacity := p.maximum
-		if p.isWeighted {
-			//nolint:gosec // there's no overflow
-			capacity = uint64(p.window.Len()) + uint64(p.probation.Len()) + uint64(p.protected.Len())
+		if nodeWeight > p.windowMaximum {
+			p.window.PushFront(n)
+		} else {
+			p.window.PushBack(n)
 		}
-		p.sketch.ensureCapacity(capacity)
+		p.ensureSketchCapacity()
 	}
 
 	p.sketch.increment(p.keyOf(n))
 	p.climber.recordMiss()
-
-	if !isAlive {
-		return
-	}
-
-	if nodeWeight > p.windowMaximum {
-		p.window.PushFront(n)
-	} else {
-		p.window.PushBack(n)
-	}
-	if nodeWeight > p.maximum {
+	if isAlive && nodeWeight > p.maximum {
 		// Linked first: the eviction is declined if a writer has set the weight to zero in place
 		// since it was read above, and the entry must then stay in the policy.
 		p.evictNode(n)
 	}
+}
+
+// A weighted cache can fill entirely through updates, without another insertion.
+// Size the sketch by the number of linked entries, not their combined weight.
+func (p *policy[K]) ensureSketchCapacity() {
+	if p.weightedSize < p.maximum>>1 {
+		return
+	}
+	capacity := p.maximum
+	if p.isWeighted {
+		//nolint:gosec // queue lengths are non-negative
+		capacity = uint64(p.window.Len()) + uint64(p.probation.Len()) + uint64(p.protected.Len())
+	}
+	p.sketch.ensureCapacity(capacity)
 }
 
 func (p *policy[K]) update(n, old node.Node, kind accessKind) {
@@ -230,6 +231,9 @@ func (p *policy[K]) update(n, old node.Node, kind accessKind) {
 	p.updateNode(n, old)
 	n.SetPolicyWeight(uint32(nodeWeight))
 	p.adjustAccounted(n, 0, nodeWeight)
+	if p.isWeighted {
+		p.ensureSketchCapacity()
+	}
 	if nodeWeight > p.maximum {
 		p.evictNode(n)
 		return
@@ -272,6 +276,7 @@ func (p *policy[K]) reweigh(n node.Node) {
 	}
 	n.SetPolicyWeight(uint32(newWeight))
 	p.adjustAccounted(n, oldWeight, newWeight)
+	p.ensureSketchCapacity()
 
 	switch {
 	case newWeight > p.maximum:

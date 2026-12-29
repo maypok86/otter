@@ -364,6 +364,30 @@ func TestPolicy_UpdateAboveTheMaximum(t *testing.T) {
 	}
 }
 
+func TestPolicy_WeightUpdateStartsRecordingReads(t *testing.T) {
+	t.Parallel()
+
+	nm := node.NewManager[int, int](node.Config{WithWeight: true})
+	for _, inPlace := range []bool{false, true} {
+		p := newTestPolicy(nm, 100, removeAll)
+		hot := nm.Create(1, 1, 0, 0, 1)
+		n := nm.Create(2, 2, 0, 0, 0)
+		p.add(hot)
+		p.add(n)
+		require.True(t, p.sketch.isNotInitialized())
+		if inPlace {
+			n.SetWeight(49)
+			p.reweigh(n)
+		} else {
+			n.Retire()
+			p.update(nm.Create(2, 3, 0, 0, 49), n, accessQuiet)
+		}
+		require.Zero(t, p.sketch.frequency(2))
+		p.access(hot)
+		require.Equal(t, uint64(1), p.sketch.frequency(1))
+	}
+}
+
 func TestPolicy_DecreaseWindowSkipsZeroWeight(t *testing.T) {
 	t.Parallel()
 
