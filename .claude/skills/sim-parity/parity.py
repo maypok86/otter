@@ -67,6 +67,8 @@ ARC_LARGE = {"s3", "ds1"}
 # audit-regret skills), with the cache sizes its gate runs them at. Each entry is the generator
 # command (relative to traps/; OUT is the output directory) and the produced files.
 TRAPS = [
+    ("gen_longreturn.py --mode burst --out OUT/longreturn_5000.lirs", None),
+    ("gen_longreturn.py --mode steady --out OUT/longreturn_steady_5000.lirs", None),
     ("gen.py mixture --max 8192 --dfrac 0.10 --out OUT/mixture_8192_d010.lirs", None),
     ("gen.py mixture --max 8192 --dfrac 0.25 --out OUT/mixture_8192_d025.lirs", None),
     ("gen.py mixture --max 32768 --dfrac 0.25 --out OUT/mixture_32768_d025.lirs", None),
@@ -133,7 +135,8 @@ TRAPS_LARGE = [
     ("workload.py specs/hazefloor.json --out OUT/hazefloor_8192.lirs", None),
 ]
 # Traps the gate runs at more than the size in their name.
-TRAP_SIZES = {"attack_whisper": [8192, 16384], "strad_p8": [4096, 4097], "strad_stat": [4096, 4097]}
+TRAP_SIZES = {"attack_whisper": [8192, 16384], "strad_p8": [4096, 4097], "strad_stat": [4096, 4097],
+              "longreturn": [5000]}
 
 RESULT = re.compile(r"Simulation for cache (\S+) at capacity (\d+) completed with hit ratio ([\d.]+)%")
 DONE = "All simulations are complete"
@@ -302,7 +305,8 @@ HASH_TO = """func (s *sketch[K]) hash(k K) uint64 {
 	h ^= h >> 11
 	h *= 0xac4c1b51
 	h ^= h >> 15
-	return uint64(h)
+	// The block uses the high bits of a 64-bit hash; rehash reads the low 32.
+	return uint64(h)<<32 | uint64(h)
 }"""
 REHASH_FROM = """func rehash(h uint64) uint64 {
 	h *= 0x31848bab
