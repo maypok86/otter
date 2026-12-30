@@ -64,7 +64,9 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 	maximum := c.GetMaximum()
 	savedSize, size := uint64(0), uint64(0)
 	var warm []warmKey[K]
-	for size < maximum {
+	// A weighted cache can still admit zero-weight entries after reaching its maximum.
+	// Their weight in this cache may differ from the one in the snapshot.
+	for size < maximum || c.IsWeighted() {
 		var entry Entry[K, V]
 		if err := dec.Decode(&entry); err != nil {
 			if errors.Is(err, io.EOF) {
@@ -81,6 +83,10 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 		if c.cache.withExpiration && entry.ExpiresAtNano <= nowNano {
 			continue
 		}
+		weight := uint64(c.cache.weigher(entry.Key, entry.Value))
+		if size >= maximum && weight != 0 {
+			continue
+		}
 		c.Set(entry.Key, entry.Value)
 		if c.cache.withExpiration && entry.ExpiresAtNano != unreachableExpiresAt {
 			c.cache.setExpiresAt(entry.Key, func(int64) int64 { return entry.ExpiresAtNano })
@@ -89,7 +95,7 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 			c.cache.setRefreshableAt(entry.Key, func(int64) int64 { return entry.RefreshableAtNano })
 		}
 		savedSize += uint64(entry.Weight)
-		size += uint64(c.cache.weigher(entry.Key, entry.Value))
+		size += weight
 
 		// only a cache with an eviction policy has anything to warm up
 		if !c.cache.withEviction {
@@ -249,8 +255,11 @@ func SaveCacheTo[K comparable, V any](c *Cache[K, V], w io.Writer) error {
 	// pointer as the value it points to.
 	var e Entry[K, V]
 	for entry := range c.Hottest() {
-		if size >= maximum {
-			break
+		if size >= maximum && entry.Weight != 0 {
+			if !c.IsWeighted() {
+				break
+			}
+			continue
 		}
 
 		e = entry
