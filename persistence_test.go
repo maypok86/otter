@@ -302,6 +302,33 @@ func TestSaveCacheToFile_KeepsLinkAndMode(t *testing.T) {
 	require.Equal(t, 1, v)
 }
 
+// A link whose target does not exist yet is still a link: the save creates the target,
+// in its directory, rather than replacing the link with a regular file.
+func TestSaveCacheToFile_BrokenLink(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "data", "cache.gob")
+	link := filepath.Join(dir, "cache.gob")
+	require.NoError(t, os.Symlink(filepath.Join("data", "cache.gob"), link))
+
+	c := Must(&Options[int, int]{MaximumSize: 10})
+	c.Set(1, 1)
+	require.NoError(t, SaveCacheToFile(c, link))
+
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	require.NotZero(t, info.Mode()&os.ModeSymlink, "the link was replaced")
+	loaded := Must(&Options[int, int]{MaximumSize: 10})
+	require.NoError(t, LoadCacheFromFile(loaded, target))
+	v, ok := loaded.GetIfPresent(1)
+	require.True(t, ok)
+	require.Equal(t, 1, v)
+}
+
 // A snapshot and the cache it is loaded into may count their maxima in different units: entries
 // or weight. The cache is filled up to its own maximum.
 func TestLoadCacheFrom_FillsInTheCacheUnits(t *testing.T) {
