@@ -162,9 +162,7 @@ func warmUp[K comparable, V any](c *Cache[K, V], keys []warmKey[K]) {
 // While the operation is in progress further eviction maintenance will be halted.
 func SaveCacheToFile[K comparable, V any](c *Cache[K, V], filePath string) error {
 	// The file a link points to is replaced, not the link, as when the file was written in place.
-	if resolved, err := filepath.EvalSymlinks(filePath); err == nil {
-		filePath = resolved
-	}
+	filePath = resolveSavePath(filePath)
 
 	// Create dir if it doesn't exist.
 	dir := filepath.Dir(filePath)
@@ -194,6 +192,31 @@ func SaveCacheToFile[K comparable, V any](c *Cache[K, V], filePath string) error
 		return fmt.Errorf("otter: rename %s to %s: %w", tmpPath, filePath, err)
 	}
 	return nil
+}
+
+// resolveSavePath returns the file a save to filePath replaces: the target of a link, even
+// when the target does not exist yet and EvalSymlinks cannot resolve it. A path that is not
+// a link, and a link that cannot be read or that loops, is returned as it is.
+func resolveSavePath(filePath string) string {
+	original := filePath
+	for range 40 {
+		if resolved, err := filepath.EvalSymlinks(filePath); err == nil {
+			return resolved
+		}
+		info, err := os.Lstat(filePath)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return filePath
+		}
+		target, err := os.Readlink(filePath)
+		if err != nil {
+			return original
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(filePath), target)
+		}
+		filePath = filepath.Clean(target)
+	}
+	return original
 }
 
 // writeCacheFile saves the data of c to file, which is to replace filePath, flushes it to disk and
