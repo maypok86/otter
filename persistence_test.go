@@ -475,3 +475,33 @@ func TestLoadCacheFrom_ZeroWeightAtCapacity(t *testing.T) {
 	require.NoError(t, LoadCacheFrom(loaded, &buf))
 	require.Equal(t, 101, loaded.EstimatedSize())
 }
+
+// Encode the snapshot directly so the entry that fills the cache comes first,
+// independent of eviction order. Only the destination charges for key 2.
+func TestLoadCacheFrom_DifferentWeightsAtCapacity(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	require.NoError(t, enc.Encode(uint64(10)))
+	for i, weight := range []uint32{10, 0, 0} {
+		require.NoError(t, enc.Encode(Entry[int, uint32]{Key: i + 1, Value: weight, Weight: weight}))
+	}
+
+	loaded := Must(&Options[int, uint32]{
+		MaximumWeight: 10,
+		Weigher: func(key int, value uint32) uint32 {
+			if key == 2 {
+				return 5
+			}
+			return value
+		},
+	})
+	require.NoError(t, LoadCacheFrom(loaded, &buf))
+	_, first := loaded.GetIfPresent(1)
+	_, second := loaded.GetIfPresent(2)
+	_, third := loaded.GetIfPresent(3)
+	require.True(t, first)
+	require.False(t, second)
+	require.True(t, third)
+}
