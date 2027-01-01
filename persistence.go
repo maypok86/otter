@@ -84,7 +84,7 @@ func LoadCacheFrom[K comparable, V any](c *Cache[K, V], r io.Reader) error {
 			continue
 		}
 		weight := uint64(c.cache.weigher(entry.Key, entry.Value))
-		if size >= maximum && weight != 0 {
+		if weight > maximum-size {
 			continue
 		}
 		c.Set(entry.Key, entry.Value)
