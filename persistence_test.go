@@ -19,6 +19,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -504,4 +505,23 @@ func TestLoadCacheFrom_DifferentWeightsAtCapacity(t *testing.T) {
 	require.True(t, first)
 	require.False(t, second)
 	require.True(t, third)
+}
+
+func TestLoadCacheFrom_SkipsEntriesThatDoNotFit(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	require.NoError(t, enc.Encode(uint64(31)))
+	for i, weight := range []uint32{15, 6, 6, 4} {
+		require.NoError(t, enc.Encode(Entry[int, uint32]{Key: i + 1, Value: weight, Weight: weight}))
+	}
+
+	loaded := Must(&Options[int, uint32]{
+		MaximumWeight: 10,
+		Weigher:       func(_ int, value uint32) uint32 { return value },
+	})
+	require.NoError(t, LoadCacheFrom(loaded, &buf))
+	loaded.CleanUp()
+	require.Equal(t, map[int]uint32{2: 6, 4: 4}, maps.Collect(loaded.All()))
 }
