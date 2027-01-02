@@ -1830,3 +1830,190 @@ func TestCache_SkippedTickCleansUpOnceTheLockIsReleased(t *testing.T) {
 		return expired.Load() == 10
 	}, 5*time.Second, time.Millisecond)
 }
+
+func TestCache_EvictionOrderDoesNotDuplicateReinsertedKey(t *testing.T) {
+	t.Parallel()
+
+	type seqFactory struct {
+		name string
+		seq  func(c *Cache[int, string]) func(func(Entry[int, string]) bool)
+	}
+	iters := []seqFactory{
+		{name: "Hottest", seq: func(c *Cache[int, string]) func(func(Entry[int, string]) bool) { return c.Hottest() }},
+		{name: "Coldest", seq: func(c *Cache[int, string]) func(func(Entry[int, string]) bool) { return c.Coldest() }},
+	}
+
+	for _, it := range iters {
+		t.Run(it.name+"/invalidate_and_reinsert", func(t *testing.T) {
+			t.Parallel()
+
+			var blockNext atomic.Bool
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unlock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unlock()
+
+			exec := &trackingExecutor{}
+			c := Must(&Options[int, string]{
+				MaximumSize: 100,
+				OnDeletion:  func(DeletionEvent[int, string]) {},
+				Executor: func(fn func()) {
+					if blockNext.CompareAndSwap(true, false) {
+						close(entered)
+						<-release
+					}
+					exec.execute(fn)
+				},
+			})
+
+			c.Set(1, "v1")
+			c.Set(2, "v2")
+			c.CleanUp()
+
+			// Pause Invalidate(1) after it retires key 1's node and before its delete task
+			// reaches the write buffer.
+			blockNext.Store(true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.Invalidate(1)
+			}()
+			<-entered
+
+			// Re-insert key 1 so maintenance links its new node while the retired node is still
+			// linked in the eviction policy.
+			c.Set(1, "v1-new")
+
+			seen := make(map[int]int)
+			vals := make(map[int]string)
+			for e := range it.seq(c) {
+				seen[e.Key]++
+				vals[e.Key] = e.Value
+			}
+
+			unlock()
+			<-done
+			exec.wg.Wait()
+
+			require.Equal(t, map[int]int{1: 1, 2: 1}, seen)
+			require.Equal(t, map[int]string{1: "v1-new", 2: "v2"}, vals)
+			validateCache(t, c)
+		})
+
+		t.Run(it.name+"/replace_during_walk_with_retired_duplicate", func(t *testing.T) {
+			t.Parallel()
+
+			var blockNext atomic.Bool
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unlock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unlock()
+
+			exec := &trackingExecutor{}
+			c := Must(&Options[int, string]{
+				MaximumSize: 100,
+				OnDeletion:  func(DeletionEvent[int, string]) {},
+				Executor: func(fn func()) {
+					if blockNext.CompareAndSwap(true, false) {
+						close(entered)
+						<-release
+					}
+					exec.execute(fn)
+				},
+			})
+
+			c.Set(1, "v1")
+			c.Set(2, "v2")
+			c.CleanUp()
+
+			blockNext.Store(true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.Invalidate(1)
+			}()
+			<-entered
+
+			// Re-insert key 1 with an inline string value so a later update during the walk
+			// replaces this new node while the earlier retired node is still in the policy.
+			c.Set(1, "v1-new")
+
+			seen := make(map[int]int)
+			replaced := false
+			for e := range it.seq(c) {
+				seen[e.Key]++
+				if e.Key == 1 && !replaced {
+					replaced = true
+					c.Set(1, "v1-during-walk")
+				}
+			}
+
+			unlock()
+			<-done
+			exec.wg.Wait()
+
+			require.Equal(t, map[int]int{1: 1, 2: 1}, seen)
+			validateCache(t, c)
+		})
+
+		t.Run(it.name+"/out_of_order_replacements", func(t *testing.T) {
+			t.Parallel()
+
+			var blockNext atomic.Bool
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unlock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unlock()
+
+			exec := &trackingExecutor{}
+			c := Must(&Options[int, string]{
+				MaximumSize: 100,
+				OnDeletion:  func(DeletionEvent[int, string]) {},
+				Executor: func(fn func()) {
+					if blockNext.CompareAndSwap(true, false) {
+						close(entered)
+						<-release
+					}
+					exec.execute(fn)
+				},
+			})
+
+			c.Set(1, "v1")
+			c.Set(2, "v2")
+			c.CleanUp()
+
+			// The first update of a string replaces the inline node with a boxed node. Pause
+			// before its update task reaches the write buffer.
+			blockNext.Store(true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.Set(1, "v1-mid")
+			}()
+			<-entered
+
+			// Replace the boxed node via Invalidate + Set so maintenance adds a third node
+			// while the first retired node is still linked.
+			c.Invalidate(1)
+			c.Set(1, "v1-final")
+
+			seen := make(map[int]int)
+			vals := make(map[int]string)
+			for e := range it.seq(c) {
+				seen[e.Key]++
+				vals[e.Key] = e.Value
+			}
+
+			unlock()
+			<-done
+			exec.wg.Wait()
+
+			require.Equal(t, map[int]int{1: 1, 2: 1}, seen)
+			require.Equal(t, map[int]string{1: "v1-final", 2: "v2"}, vals)
+			validateCache(t, c)
+		})
+	}
+}

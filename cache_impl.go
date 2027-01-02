@@ -1986,9 +1986,8 @@ func (c *cache[K, V]) removeNode(n node.Node, nowNanos int64, removal nodeRemova
 // n itself while it is the key's node, also while a write is replacing or removing it; the node
 // that replaced it; or nil if the key has been removed. A replaced node would otherwise be skipped,
 // and its key with it: the hash table's Range copies a bucket's nodes and reports them after
-// releasing its lock, and in a bounded cache the node that replaced it is not in the policy until
-// its task runs. Each key is reported once: Range copies a bucket with all of its keys at once, and
-// a replacing node is not linked into the policy while it is walked under evictionMutex.
+// releasing its lock, and in a bounded cache a node replaced during the walk is not in the policy
+// until its task runs.
 func (c *cache[K, V]) current(n node.Node) node.Node {
 	if n.IsAlive() {
 		return n
@@ -2560,11 +2559,31 @@ func (c *cache[K, V]) evictionOrder(hottest bool) iter.Seq[Entry[K, V]] {
 		defer c.evictionMutex.Unlock()
 		c.maintenance(nil)
 
+		// Out-of-order write-buffer tasks can leave a retired node linked in the policy alongside
+		// a newer node for the same key. Skip a retired node whose replacement is already linked
+		// in the policy (it is visited at its own position), and deduplicate yielded keys in case
+		// that replacement is itself replaced during the walk or several retired nodes share a key.
+		var seen map[K]struct{}
 		for n := range seq {
 			nowNano := c.clock.NowNano()
-			if n = c.current(n); n == nil || n.HasExpired(nowNano) {
+			if !n.IsAlive() {
+				cur := c.hashmap.Get(c.nodeManager.Key(n))
+				if cur == nil || (cur != n && c.evictionPolicy.contains(cur)) {
+					continue
+				}
+				n = cur
+			}
+			if n.HasExpired(nowNano) {
 				continue
 			}
+			key := c.nodeManager.Key(n)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[K]struct{})
+			}
+			seen[key] = struct{}{}
 			if !yield(c.nodeToEntry(n, nowNano)) {
 				return
 			}

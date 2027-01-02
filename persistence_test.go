@@ -23,6 +23,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -504,4 +506,91 @@ func TestLoadCacheFrom_DifferentWeightsAtCapacity(t *testing.T) {
 	require.True(t, first)
 	require.False(t, second)
 	require.True(t, third)
+}
+
+func TestSaveCacheTo_DoesNotDuplicateOrDropEntriesWithRetiredDuplicate(t *testing.T) {
+	t.Parallel()
+
+	var blockNext atomic.Bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unlock()
+
+	exec := &trackingExecutor{}
+	weigher := func(_ int, v string) uint32 {
+		return uint32(len(v))
+	}
+	opts := Options[int, string]{
+		MaximumWeight: 4,
+		Weigher:       weigher,
+		OnDeletion:    func(DeletionEvent[int, string]) {},
+		Executor: func(fn func()) {
+			if blockNext.CompareAndSwap(true, false) {
+				close(entered)
+				<-release
+			}
+			exec.execute(fn)
+		},
+	}
+	saved := Must(&opts)
+
+	// Key 1 starts at weight 0 so its retired node occupies no capacity when key 1 is
+	// re-inserted at weight 2 alongside key 2 (weight 2).
+	saved.Set(1, "")
+	saved.Set(2, "bb")
+	saved.CleanUp()
+
+	// Pause Invalidate(1) after retiring key 1's node and before its delete task reaches the
+	// write buffer.
+	blockNext.Store(true)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		saved.Invalidate(1)
+	}()
+	<-entered
+
+	// Re-insert key 1 at weight 2. Both the new node and the retired node are in the policy
+	// when SaveCacheTo iterates Hottest; encoding key 1 twice would charge weight 4 and drop
+	// key 2 from the snapshot.
+	saved.Set(1, "aa")
+	saved.CleanUp()
+	// Promote key 1 to protected so both nodes for key 1 are visited before key 2.
+	saved.GetIfPresent(1)
+	saved.GetIfPresent(1)
+
+	var buf bytes.Buffer
+	require.NoError(t, SaveCacheTo(saved, &buf))
+
+	unlock()
+	<-done
+	exec.wg.Wait()
+
+	// Verify the raw gob stream has no duplicate keys and kept key 2.
+	dec := gob.NewDecoder(bytes.NewReader(buf.Bytes()))
+	var maxWeight uint64
+	require.NoError(t, dec.Decode(&maxWeight))
+	counts := make(map[int]int)
+	for {
+		var entry Entry[int, string]
+		err := dec.Decode(&entry)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		counts[entry.Key]++
+	}
+	require.Equal(t, map[int]int{1: 1, 2: 1}, counts)
+
+	loaded := Must(&Options[int, string]{MaximumWeight: 4, Weigher: weigher})
+	require.NoError(t, LoadCacheFrom(loaded, &buf))
+	v1, ok1 := loaded.GetIfPresent(1)
+	v2, ok2 := loaded.GetIfPresent(2)
+	require.True(t, ok1)
+	require.Equal(t, "aa", v1)
+	require.True(t, ok2)
+	require.Equal(t, "bb", v2)
+	validateCache(t, saved)
 }
